@@ -273,6 +273,26 @@ def _clock(moment):
     return moment.astimezone().strftime("%-I:%M %p")
 
 
+def _day_and_clock(moment):
+    """Return an aware datetime as a local day and clock time for a log line."""
+
+    local = moment.astimezone()
+    return f"{local.strftime('%b')} {local.day} at {_clock(local)}"
+
+
+def guide_end(page_html, now):
+    """Return the end of the last schedule entry when the guide of the page is over.
+
+    Invariant: a warning of the poll says why the page names no film.
+    The site can stop the supply of its guide. Then the page has its
+    usual layout, and each entry of its schedule is in the past. That
+    is not a page with no title. Return None when the page has no
+    schedule, or when an entry ends after now."""
+
+    last_end = max((entry[1] for entry in _schedule_entries(page_html)), default=None)
+    return last_end if last_end is not None and last_end <= now else None
+
+
 def parse_whatson_page(page_html, now=None):
     """Return the current film and the upcoming films of the now-playing page.
 
@@ -737,9 +757,16 @@ def poll_criterion_now():
                     f"{len(upcoming)} upcoming{source}"
                 )
             else:
-                current_app.logger.warning(
-                    "Criterion 24/7: no title found on the now-playing page"
-                )
+                ended = guide_end(r.text, now)
+                if ended:
+                    current_app.logger.warning(
+                        f"Criterion 24/7: the guide of the now-playing page ended "
+                        f"on {_day_and_clock(ended)}. The page names no film"
+                    )
+                else:
+                    current_app.logger.warning(
+                        "Criterion 24/7: no title found on the now-playing page"
+                    )
         except Exception:
             current_app.logger.warning(traceback.format_exc())
 

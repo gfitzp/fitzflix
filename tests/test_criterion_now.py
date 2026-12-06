@@ -1534,6 +1534,84 @@ def test_a_heading_that_names_no_entry_with_no_film_on_is_stale(app, monkeypatch
     assert timedelta(seconds=30) < wait <= criterion_now.STALE_RETRY
 
 
+LIVE_GUIDE_END = datetime(2026, 10, 21, 13, 1, 34, tzinfo=timezone.utc)
+
+
+def poll_warnings(app, monkeypatch, caplog, page, moment):
+    """Run 1 poll of a page at a set time and return its warnings."""
+
+    import logging
+
+    import app.criterion.criterion_now as criterion_now
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment
+
+    def fake_requests_get(url, timeout=None):
+        class FakeResponse:
+            text = page
+
+            def raise_for_status(self):
+                """Never an HTTP error."""
+
+        return FakeResponse()
+
+    monkeypatch.setattr(criterion_now, "datetime", FrozenClock)
+    monkeypatch.setattr(criterion_now.requests, "get", fake_requests_get)
+    with app.app_context():
+        with caplog.at_level(logging.WARNING, logger="app"):
+            assert criterion_now.poll_criterion_now() is True
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+
+
+def test_the_guide_of_a_page_is_over_when_each_entry_is_in_the_past(app):
+    from app.criterion.criterion_now import guide_end
+
+    page = channel_heading_page()
+    with app.app_context():
+        assert guide_end(page, LIVE_NOW) is None
+        assert guide_end(page, LIVE_GUIDE_END - timedelta(seconds=1)) is None
+        assert guide_end(page, LIVE_GUIDE_END) == LIVE_GUIDE_END
+        assert guide_end(page, LIVE_GUIDE_END + timedelta(days=2)) == LIVE_GUIDE_END
+        assert guide_end("<html>redesigned</html>", LIVE_NOW) is None
+
+
+@pytest.mark.parametrize("heading", [True, False])
+def test_the_poll_says_when_the_guide_of_the_page_ended(
+    app, monkeypatch, caplog, heading
+):
+    """A page with its usual layout and an old guide is not a page with no title."""
+
+    page = channel_heading_page()
+    if not heading:
+        page = re.sub(r"<h1[^>]*>.*?</h1>", "", page)
+    moment = LIVE_GUIDE_END + timedelta(days=1, hours=17)
+    ended = LIVE_GUIDE_END.astimezone()
+    warnings = poll_warnings(app, monkeypatch, caplog, page, moment)
+    assert warnings == [
+        "Criterion 24/7: the guide of the now-playing page ended on "
+        f"{ended.strftime('%b')} {ended.day} at {ended.strftime('%-I:%M %p')}. "
+        "The page names no film"
+    ]
+    with app.app_context():
+        import app.criterion.criterion_now as criterion_now
+
+        assert app.redis.get(criterion_now.NOW_KEY) is None
+
+
+def test_the_poll_says_no_title_for_a_page_with_no_schedule(app, monkeypatch, caplog):
+    warnings = poll_warnings(
+        app, monkeypatch, caplog, "<html>redesigned</html>", LIVE_NOW
+    )
+    assert warnings == ["Criterion 24/7: no title found on the now-playing page"]
+
+
 def test_the_poller_reads_the_watch_live_page():
     from app.criterion.criterion_now import WATCH_LIVE_URL, WHATSON_URL
 
