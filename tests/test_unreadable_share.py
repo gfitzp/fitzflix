@@ -542,7 +542,47 @@ def test_the_heal_does_not_unmount_a_share_on_an_old_answer(
     finally:
         released.set()
 
-    assert actions == [f"{mounted_share} came back on its own"]
+    # The share gets no remount. The health check reports it until the
+    # probe that opens the folder gets its new try.
+    assert actions == []
+    assert calls == []
+
+
+def test_the_heal_starts_no_new_open_of_a_share_that_does_not_open(
+    app, mounted_share, probe_clock, monkeypatch
+):
+    """Each health check left 1 more thread that hangs for a share that did not open."""
+
+    import subprocess as subprocess_module
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"Movies": "nfs://nas.test/Movies"})
+    monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    key = (maintenance._readable, mounted_share)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        probe = maintenance._probes[key]
+        probe_clock.now += 30
+        assert maintenance.heal_mounts([mounted_share], app.redis, app.config) == []
+        assert maintenance._probes[key] is probe
+    finally:
+        released.set()
+
     assert calls == []
 
 
@@ -565,11 +605,15 @@ def test_only_the_probes_of_the_mount_are_given_up(tmp_path):
         for key in kept + dropped:
             maintenance._probes[key] = {"started": 0, "retry": 60}
     try:
+        maintenance._forget_probes(mount, maintenance._mounted)
+        left = [key for key in kept + dropped if key in maintenance._probes]
+        assert left == kept + [dropped[0], dropped[2]]
+
         maintenance._forget_probes(mount)
         assert [key for key in kept + dropped if key in maintenance._probes] == kept
     finally:
         with maintenance._probes_lock:
-            for key in kept:
+            for key in kept + dropped:
                 maintenance._probes.pop(key, None)
 
 

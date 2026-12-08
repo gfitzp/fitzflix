@@ -309,8 +309,8 @@ def _answer_in_time(question, path, timeout):
     immediately.
 
     The heal of a mount is the exception to the invariant. It calls
-    _forget_probes, and the next question starts a new thread
-    immediately, with the first retry time.
+    _forget_probes, and the next question that it forgot starts a new
+    thread immediately, with the first retry time.
 
     A probe that is older than its retry time is given up. Thus, a call
     that never returns cannot make the volume read as dead until the
@@ -352,19 +352,24 @@ def _answer_in_time(question, path, timeout):
     return probe.get("ok", False)
 
 
-def _forget_probes(mount):
-    """Give up each probe in progress of a mount and of the paths below it.
+def _forget_probes(mount, question=None):
+    """Give up the probes in progress of a mount and of the paths below it.
 
-    The heal must not judge a mount by an old answer. A probe that hangs
-    can be as old as its retry time, and the share can be back. A call
-    that hangs on the old mount says nothing about a new mount. Thus,
-    the next question after this call starts a new probe.
+    The heal must not unmount a share on an old answer. A probe that
+    hangs can be as old as its retry time, and the share can be back. A
+    call that hangs on the old mount says nothing about a new mount.
+    Thus, the next question after this call starts a new probe.
+
+    With a question, only the probes of that question go. The probes of
+    the other questions keep their retry time.
     """
 
     with _probes_lock:
-        for key in list(_probes):
-            if key[1] == mount or key[1].startswith(mount + os.sep):
-                del _probes[key]
+        for asked, path in list(_probes):
+            if question not in (None, asked):
+                continue
+            if path == mount or path.startswith(mount + os.sep):
+                del _probes[(asked, path)]
 
 
 def _mounted(path):
@@ -853,12 +858,6 @@ def heal_mounts(dead_mounts, connection, config):
         # of the healthy share then breaks the Plex streams and the
         # library copies on it.
 
-        # The questions below must get answers from now. An answer of a
-        # probe that hangs since an earlier health check can unmount a
-        # share that came back.
-
-        _forget_probes(mount)
-
         # The share is healthy. It must not hold the cooldown. A real
         # death some minutes later still gets its heal.
 
@@ -866,6 +865,14 @@ def heal_mounts(dead_mounts, connection, config):
             connection.delete(cooldown_key)
             actions.append(f"{mount} came back on its own")
             continue
+
+        # The question that permits the force-unmount must get an answer
+        # from now. A probe that hangs since an earlier health check can
+        # unmount a share that came back. The probe that opens the
+        # folder stays. A share that does not open comes here in each
+        # health check, and each new probe of it leaves a thread.
+
+        _forget_probes(mount, _mounted)
 
         # A share that is mounted and answers gets no remount. A remount
         # does not remove the cause that keeps its folders closed. The
