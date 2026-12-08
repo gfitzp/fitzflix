@@ -308,6 +308,10 @@ def _answer_in_time(question, path, timeout):
     for its own full timeout. If the probe is older, the answer is False
     immediately.
 
+    The heal of a mount is the exception to the invariant. It calls
+    _forget_probes, and the next question starts a new thread
+    immediately, with the first retry time.
+
     A probe that is older than its retry time is given up. Thus, a call
     that never returns cannot make the volume read as dead until the
     process restarts. Each give-up doubles the retry time of the next
@@ -351,8 +355,10 @@ def _answer_in_time(question, path, timeout):
 def _forget_probes(mount):
     """Give up each probe in progress of a mount and of the paths below it.
 
-    A call that hangs on the old mount says nothing about a new mount.
-    The next question after a remount must start a new probe.
+    The heal must not judge a mount by an old answer. A probe that hangs
+    can be as old as its retry time, and the share can be back. A call
+    that hangs on the old mount says nothing about a new mount. Thus,
+    the next question after this call starts a new probe.
     """
 
     with _probes_lock:
@@ -846,6 +852,12 @@ def heal_mounts(dead_mounts, connection, config):
         # seconds. The probe can see the drop before that. A force-unmount
         # of the healthy share then breaks the Plex streams and the
         # library copies on it.
+
+        # The questions below must get answers from now. An answer of a
+        # probe that hangs since an earlier health check can unmount a
+        # share that came back.
+
+        _forget_probes(mount)
 
         # The share is healthy. It must not hold the cooldown. A real
         # death some minutes later still gets its heal.

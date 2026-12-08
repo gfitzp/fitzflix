@@ -486,18 +486,64 @@ def test_a_remount_is_not_judged_by_a_probe_of_the_old_mount(
             monkeypatch.setattr(maintenance.os, "scandir", real_scandir)
         return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
 
+    # The heal waits for each of its probes. A short timeout keeps the
+    # test fast.
+    real_alive = maintenance.volume_alive
+
+    def alive(mount, timeout=10):
+        return real_alive(mount, timeout=0.05)
+
     monkeypatch.setitem(app.config, "MOUNT_URLS", {"Movies": "nfs://nas.test/Movies"})
+    monkeypatch.setattr(maintenance, "volume_alive", alive)
     monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
     monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
     monkeypatch.setattr(maintenance.os, "scandir", held)
     try:
-        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
-        probe_clock.now += 30
         actions = maintenance.heal_mounts([mounted_share], app.redis, app.config)
     finally:
         released.set()
 
     assert actions == [f"remounted {mounted_share}"]
+
+
+def test_the_heal_does_not_unmount_a_share_on_an_old_answer(
+    app, mounted_share, probe_clock, monkeypatch
+):
+    """A probe that hung since an earlier health check unmounted a share that was back."""
+
+    import subprocess as subprocess_module
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_statvfs = os.statvfs
+
+    def held(path):
+        released.wait(30)
+        return real_statvfs(path)
+
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"Movies": "nfs://nas.test/Movies"})
+    monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
+    monkeypatch.setattr(maintenance.os, "statvfs", held)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        assert maintenance.volume_mounted(mounted_share, timeout=0.01) is False
+
+        # The share is back, but the 2 calls of the earlier check stay.
+        monkeypatch.setattr(maintenance.os, "statvfs", real_statvfs)
+        probe_clock.now += 30
+        actions = maintenance.heal_mounts([mounted_share], app.redis, app.config)
+    finally:
+        released.set()
+
+    assert actions == [f"{mounted_share} came back on its own"]
+    assert calls == []
 
 
 def test_only_the_probes_of_the_mount_are_given_up(tmp_path):
