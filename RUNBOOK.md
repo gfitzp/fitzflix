@@ -248,3 +248,17 @@ The web program has 10 seconds to finish its requests at a restart. A request th
 The request that matters most is the delete of a file. The delete removes the record first. Then it deletes the archive of the file in S3. A restart between these 2 steps leaves an archive that no record claims. The weekly audit of the bucket handles such an archive, and its mail names it. You do not need to do anything, but expect that name in the mail.
 
 To prevent this, look at the end of `logs/access.log` before a restart of the web program. If the last lines are from this minute, a person uses the pages.
+
+## A share is mounted, but its folders do not open
+
+You see a health mail with the text "is mounted, but its folders do not open". The System page shows the share as "not available". The jobs that must read the share wait.
+
+The usual cause is a macOS privacy prompt that waits on the screen of the server. macOS asks if an application can read files on a network volume. It asks again after an update of an application that has no developer signature, such as Sonarr or Radarr. While the prompt waits, macOS also holds each open of a file by the other programs. The questions that do not open a file still get an answer, so the share looks healthy.
+
+1. Open the screen of the server, for example with Screen Sharing.
+2. Find the prompt and answer it.
+3. Do nothing more. The jobs that waited continue, and a second health mail says that the share recovered.
+
+Fitzflix does not remount a share in this condition. A remount does not remove the prompt, and it breaks the Plex streams from the share.
+
+After an update of Sonarr or Radarr, look at the screen for this prompt.

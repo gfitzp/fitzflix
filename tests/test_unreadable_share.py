@@ -1,0 +1,528 @@
+"""Test a library share that is mounted but cannot be read.
+
+macOS can hold each open of a file on a network volume while a privacy
+prompt waits on the screen. The stat calls still answer. These tests
+cover the 3 rules for that condition. A file that keeps its path touches
+nothing on the share. A volume is alive only when its folder opens, and
+the remount leaves a share that is mounted. An error names the TMDB
+payload only when the apply of the payload failed.
+"""
+
+import errno
+import glob
+import json
+import logging
+import os
+import threading
+import zlib
+
+import pytest
+
+from app import db
+from tests.factories import make_movie, make_movie_file
+from tests.test_scheduling import scheduled_jobs
+
+
+def _payload(details):
+    return zlib.compress(json.dumps(details).encode("utf-8"))
+
+
+def _put_on_disk(app, file):
+    path = os.path.join(app.config["LIBRARY_DIR"], file.file_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"payload")
+    return path
+
+
+def _interrupted(path="/Volumes/Movies"):
+    return InterruptedError(errno.EINTR, "Interrupted system call", path)
+
+
+def _apply_retries(app):
+    return [
+        job
+        for queue in (app.sql_queue, app.request_queue, app.maintenance_queue)
+        for job in scheduled_jobs(queue)
+        if job.func_name == "app.metadata.tmdb_refresh.apply_tmdb_refresh"
+    ]
+
+
+def _dumps(app):
+    return glob.glob(f"{app.config['LOG_FILE']}.tmdb-payload.*")
+
+
+@pytest.fixture
+def no_dumps(app):
+    """Remove the payload dumps of a test, because the log folder is shared."""
+
+    for path in _dumps(app):
+        os.remove(path)
+    yield
+    for path in _dumps(app):
+        os.remove(path)
+
+
+@pytest.fixture
+def share_calls(app, monkeypatch):
+    """Record each call that can touch a file or a folder of the library."""
+
+    import app.media.videos as videos
+    import app.metadata.tmdb_refresh as tmdb_refresh
+
+    calls = []
+    library = app.config["LIBRARY_DIR"]
+
+    def recorded(name, real):
+        def call(path, *args, **kwargs):
+            if str(path).startswith(library):
+                calls.append((name, str(path)))
+            return real(path, *args, **kwargs)
+
+        return call
+
+    for owner, name in (
+        (tmdb_refresh.os, "listdir"),
+        (tmdb_refresh.os, "scandir"),
+        (tmdb_refresh.os, "rename"),
+        (tmdb_refresh.os, "makedirs"),
+        (tmdb_refresh.os.path, "exists"),
+        (tmdb_refresh.os.path, "isdir"),
+        (tmdb_refresh.os.path, "isfile"),
+    ):
+        monkeypatch.setattr(owner, name, recorded(name, getattr(owner, name)))
+    monkeypatch.setattr(
+        tmdb_refresh,
+        "clear_leftover_directory",
+        lambda path: calls.append(("clear", path)),
+    )
+    monkeypatch.setattr(
+        videos, "_dead_volumes", lambda paths: calls.append(("probe", paths)) or []
+    )
+    return calls
+
+
+# 1. A file that keeps its path touches nothing on the share.
+
+
+def test_a_file_that_keeps_its_path_touches_nothing_on_the_share(app, share_calls):
+    """The folder was listed for each file of a refresh that renamed nothing."""
+
+    from app.metadata.tmdb_refresh import _rename_movie_file
+
+    with app.app_context():
+        movie = make_movie("Steady Tune", 1950)
+        file = make_movie_file(movie, "DVD")
+        file.untouched_basename = file.basename
+        db.session.commit()
+        path = _put_on_disk(app, file)
+        folder = os.path.dirname(path)
+        os.makedirs(os.path.join(folder, "@eaDir"))
+        with open(os.path.join(folder, "poster.jpg"), "wb") as handle:
+            handle.write(b"art")
+        del share_calls[:]
+
+        assert _rename_movie_file(file, None) is False
+
+    assert share_calls == []
+    assert sorted(os.listdir(folder)) == sorted(
+        ["@eaDir", "poster.jpg", os.path.basename(path)]
+    )
+
+
+def test_a_file_that_keeps_its_path_still_stores_its_record(app, share_calls):
+    """The record has the details of the name, also when nothing moves."""
+
+    from app.metadata.tmdb_refresh import _rename_movie_file
+    from app.models import File
+
+    with app.app_context():
+        movie = make_movie("Stored Tune", 1950)
+        file = make_movie_file(movie, "DVD")
+        file.untouched_basename = file.basename
+        file.plex_title = "an old value"
+        db.session.commit()
+        file_id, path = file.id, file.file_path
+
+        assert _rename_movie_file(file, None) is False
+        db.session.expire_all()
+        stored = db.session.get(File, file_id)
+        assert stored.file_path == path
+        assert stored.plex_title != "an old value"
+
+
+def test_a_file_with_no_local_copy_that_keeps_its_path_gets_no_folder(app):
+    """A folder that the rename made for a file with no move stayed empty."""
+
+    from app.metadata.tmdb_refresh import _rename_movie_file
+
+    with app.app_context():
+        movie = make_movie("Absent Tune", 1950)
+        file = make_movie_file(movie, "DVD")
+        file.untouched_basename = file.basename
+        db.session.commit()
+        folder = os.path.dirname(
+            os.path.join(app.config["LIBRARY_DIR"], file.file_path)
+        )
+        assert not os.path.exists(folder)
+
+        assert _rename_movie_file(file, None) is False
+        assert not os.path.exists(folder)
+
+
+def test_an_apply_that_renames_nothing_does_not_wait_for_the_volume(app, monkeypatch):
+    """A share that cannot be read booked each apply of the night again."""
+
+    import app.media.videos as videos
+    from app.metadata.tmdb_refresh import apply_tmdb_refresh
+
+    probes = []
+    monkeypatch.setattr(
+        videos,
+        "_dead_volumes",
+        lambda paths: probes.append(paths) or ["/Volumes/Movies"],
+    )
+    with app.app_context():
+        movie = make_movie("Quiet Night", 1950)
+        for quality in ("DVD", "Bluray-1080p"):
+            file = make_movie_file(movie, quality)
+            file.untouched_basename = file.basename
+        db.session.commit()
+        movie_id = movie.id
+
+        assert apply_tmdb_refresh("Movies", movie_id) is True
+        assert probes == []
+        assert _apply_retries(app) == []
+
+
+def test_an_apply_with_new_names_asks_a_dead_volume_1_time(app, monkeypatch):
+    """Each file must not wait for 1 probe timeout while the title locks are held."""
+
+    import app.media.videos as videos
+    import app.metadata.tmdb_refresh as tmdb_refresh
+    from app.models import File
+
+    probes = []
+    monkeypatch.setattr(
+        videos,
+        "_dead_volumes",
+        lambda paths: probes.append(paths) or ["/Volumes/Movies"],
+    )
+    library = app.config["LIBRARY_DIR"]
+    stats = []
+    real_exists = os.path.exists
+    monkeypatch.setattr(
+        tmdb_refresh.os.path,
+        "exists",
+        lambda path: (stats.append(path) if str(path).startswith(library) else None)
+        or real_exists(path),
+    )
+    with app.app_context():
+        movie = make_movie("Moving Night", 1950)
+        files = []
+        for quality in ("DVD", "Bluray-1080p"):
+            file = make_movie_file(movie, quality)
+            file.untouched_basename = file.basename
+            files.append((file.id, file.file_path))
+        movie.year = 1951
+        db.session.commit()
+        movie_id = movie.id
+
+        assert tmdb_refresh.apply_tmdb_refresh("Movies", movie_id) is True
+        retries = _apply_retries(app)
+        try:
+            assert len(probes) == 1
+            assert stats == []
+            assert [job.kwargs["volume_waits"] for job in retries] == [1]
+            db.session.expire_all()
+            for file_id, path in files:
+                assert db.session.get(File, file_id).file_path == path
+        finally:
+            for job in retries:
+                job.delete()
+
+
+# 2. A volume is alive only when its folder opens.
+
+
+@pytest.fixture
+def mounted_share(monkeypatch, tmp_path):
+    """Return a folder that the probe sees as a mounted volume."""
+
+    import app.operations.maintenance as maintenance
+
+    volumes = tmp_path / "Volumes"
+    share = volumes / "Movies"
+    share.mkdir(parents=True)
+    monkeypatch.setattr(maintenance, "VOLUMES_ROOT", str(volumes))
+    monkeypatch.setattr(maintenance.os.path, "ismount", lambda path: True)
+    return str(share)
+
+
+def test_a_mounted_volume_whose_folder_does_not_open_is_not_alive(
+    mounted_share, monkeypatch
+):
+    """The stat calls answered for 4 hours while no folder opened."""
+
+    import app.operations.maintenance as maintenance
+
+    assert maintenance.volume_alive(mounted_share) is True
+
+    def refused(path):
+        raise _interrupted(path)
+
+    monkeypatch.setattr(maintenance.os, "scandir", refused)
+    assert maintenance.volume_mounted(mounted_share) is True
+    assert maintenance.volume_alive(mounted_share) is False
+
+
+def test_a_mounted_volume_whose_open_hangs_is_not_alive(mounted_share, monkeypatch):
+    """A held open does not end. The probe must answer in its timeout."""
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.2) is False
+        assert maintenance.volume_mounted(mounted_share, timeout=0.2) is True
+    finally:
+        released.set()
+
+
+def test_the_probe_does_not_read_the_entries_of_the_folder(mounted_share, monkeypatch):
+    """The root of a share can hold thousands of folders. The open is the test."""
+
+    import app.operations.maintenance as maintenance
+
+    class Opened:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *error):
+            return False
+
+        def __iter__(self):
+            raise AssertionError("the probe read the entries")
+
+        __next__ = __iter__
+
+    monkeypatch.setattr(maintenance.os, "scandir", lambda path: Opened())
+    assert maintenance.volume_alive(mounted_share) is True
+
+
+def test_the_probe_of_a_file_opens_the_folder_of_the_file(tmp_path, monkeypatch):
+    """The Plex analyze asks the probe about a file that is on no volume."""
+
+    import app.operations.maintenance as maintenance
+
+    monkeypatch.setattr(maintenance, "VOLUMES_ROOT", str(tmp_path / "Volumes"))
+    film = tmp_path / "library" / "Film (1950).mkv"
+    film.parent.mkdir()
+    film.write_bytes(b"payload")
+    opened = []
+    real_scandir = os.scandir
+    monkeypatch.setattr(
+        maintenance.os,
+        "scandir",
+        lambda path: opened.append(path) or real_scandir(path),
+    )
+
+    assert maintenance.volume_alive(str(film)) is True
+    assert opened == [str(film.parent)]
+
+
+def test_the_remount_leaves_a_share_that_is_mounted_but_does_not_open(app, monkeypatch):
+    """A force-unmount of a healthy share breaks the Plex streams on it."""
+
+    import subprocess as subprocess_module
+
+    import app.operations.maintenance as maintenance
+
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"Movies": "nfs://nas.test/Movies"})
+    monkeypatch.setattr(maintenance, "volume_alive", lambda mount, timeout=10: False)
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: True)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
+
+    assert maintenance.heal_mounts(["/Volumes/Movies"], app.redis, app.config) == []
+    assert calls == []
+
+    # The share took no cooldown. A real death later gets its remount.
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
+    maintenance.heal_mounts(["/Volumes/Movies"], app.redis, app.config)
+    assert any(command[0] == "osascript" for command in calls)
+
+
+def test_the_health_check_tells_an_unreadable_share_from_a_dead_share(app, monkeypatch):
+    """The message of a share that is mounted names the screen, not the mount."""
+
+    import app.operations.maintenance as maintenance
+
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: True)
+    issues = dict(maintenance._mount_issues(["/Volumes/Movies"], app.config))
+    assert list(issues) == ["unreadable:/Volumes/Movies"]
+    assert (
+        "is mounted, but its folders do not open"
+        in issues["unreadable:/Volumes/Movies"]
+    )
+    assert "privacy prompt" in issues["unreadable:/Volumes/Movies"]
+
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
+    issues = dict(maintenance._mount_issues(["/Volumes/Movies"], app.config))
+    assert issues == {
+        "mount:/Volumes/Movies": "Volume /Volumes/Movies is not mounted or not responding"
+    }
+
+
+def test_the_health_run_does_not_remount_an_unreadable_share(app, monkeypatch):
+    """The whole run: the problem is listed, and no heal action is taken."""
+
+    import app.operations.maintenance as maintenance
+
+    monkeypatch.setitem(app.config, "MOVIE_LIBRARY", "/Volumes/GhostShare/Movies")
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"GhostShare": "nfs://nas.test/G"})
+    monkeypatch.setattr(maintenance, "volume_alive", lambda mount, timeout=10: False)
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: True)
+    ran = []
+    monkeypatch.setattr(
+        maintenance.subprocess, "run", lambda command, **kwargs: ran.append(command)
+    )
+    with app.app_context():
+        dead = maintenance.missing_volumes(app.config)
+        assert dead == ["/Volumes/GhostShare"]
+        assert maintenance.heal_mounts(dead, app.redis, app.config) == []
+        assert list(dict(maintenance._mount_issues(dead, app.config))) == [
+            "unreadable:/Volumes/GhostShare"
+        ]
+    assert [command for command in ran if command[0] in ("diskutil", "osascript")] == []
+
+
+# 3. An error names the payload only when the apply of the payload failed.
+
+
+def test_an_error_after_the_apply_of_the_payload_saves_no_dump(
+    app, monkeypatch, caplog, no_dumps
+):
+    """237 mails blamed TMDB payloads that were applied and stored."""
+
+    import app.metadata.tmdb_refresh as tmdb_refresh
+    from app.models import Movie
+
+    def interrupted(f, tmdb_id):
+        raise _interrupted("/Volumes/Movies/Blamed Tune (1950)")
+
+    monkeypatch.setattr(tmdb_refresh, "_rename_movie_file", interrupted)
+    with app.app_context():
+        movie = make_movie("Blamed Tune", 1950)
+        file = make_movie_file(movie, "DVD")
+        file.untouched_basename = file.basename
+        db.session.commit()
+        movie_id = movie.id
+        payload = _payload(
+            {"id": 9100, "title": "Blamed Tune", "release_date": "1950-03-03"}
+        )
+
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert (
+                tmdb_refresh.apply_tmdb_refresh(
+                    "Movies", movie_id, tmdb_id=9100, tmdb_payload=payload
+                )
+                is False
+            )
+
+        assert _dumps(app) == []
+        assert "InterruptedError" in caplog.text
+        assert "TMDB payload" not in caplog.text
+
+        # The payload was stored before the error.
+        db.session.expire_all()
+        assert db.session.get(Movie, movie_id).tmdb_id == 9100
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_a_movie_payload_whose_apply_raises_is_saved(
+    app, monkeypatch, caplog, no_dumps, merge
+):
+    """The dump lets a person read a payload that TMDB served for a short time."""
+
+    import gzip
+
+    from app.metadata.tmdb_refresh import apply_tmdb_refresh
+    from app.models import Movie
+
+    with app.app_context():
+        movie = make_movie("Glitch Tune", 1950)
+        if merge:
+            make_movie("Glitch Tune Again", 1951, tmdb_id=9200)
+        db.session.commit()
+        movie_id = movie.id
+
+        def explode(self, tmdb_info, **kwargs):
+            raise AttributeError("'list' object has no attribute 'get'")
+
+        monkeypatch.setattr(Movie, "tmdb_movie_apply", explode)
+        info = {"id": 9200, "title": "Glitch Tune", "credits": {"cast": [["bad"]]}}
+
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert (
+                apply_tmdb_refresh(
+                    "Movies", movie_id, tmdb_id=9200, tmdb_payload=_payload(info)
+                )
+                is False
+            )
+
+        dumps = glob.glob(
+            f"{app.config['LOG_FILE']}.tmdb-payload.movie-{movie_id}.*.json.gz"
+        )
+        assert len(dumps) == 1
+        with gzip.open(dumps[0], "rb") as saved:
+            assert json.loads(saved.read()) == info
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "AttributeError" in errors[0]
+    assert f"TMDB payload that failed to apply saved to {dumps[0]}" in errors[0]
+
+
+def test_a_series_payload_that_the_database_refuses_is_saved(
+    app, monkeypatch, caplog, no_dumps
+):
+    """A value of the payload can fail at the commit, after the apply returned."""
+
+    from app.metadata.tmdb_refresh import apply_tmdb_refresh
+    from app.models import TVSeries
+    from tests.factories import make_tv_series
+
+    with app.app_context():
+        tv = make_tv_series("Refused Show")
+        db.session.commit()
+        tv_id = tv.id
+        monkeypatch.setattr(TVSeries, "tmdb_tv_apply", lambda self, tmdb_info: None)
+        real_commit = db.session.commit
+
+        def refuse():
+            monkeypatch.setattr(db.session, "commit", real_commit)
+            raise RuntimeError("Data too long for column 'tmdb_name'")
+
+        monkeypatch.setattr(db.session, "commit", refuse)
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert (
+                apply_tmdb_refresh("TV Shows", tv_id, tmdb_payload=_payload({"id": 5}))
+                is False
+            )
+
+        dumps = glob.glob(f"{app.config['LOG_FILE']}.tmdb-payload.tv-{tv_id}.*.json.gz")
+        assert len(dumps) == 1
+    assert f"TMDB payload that failed to apply saved to {dumps[0]}" in caplog.text

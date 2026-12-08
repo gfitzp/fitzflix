@@ -279,32 +279,19 @@ def mountpoint_ok(path):
     return not path.startswith(VOLUMES_ROOT + os.sep) or os.path.ismount(path)
 
 
-def volume_alive(path, timeout=10):
-    """Return True if the filesystem behind the path responds in the timeout.
+def _answer_in_time(question, path, timeout):
+    """Return the answer of a filesystem question, or False after the timeout.
 
-    A dead SMB mount can hang stat calls instead of failing them. Thus,
-    the probe runs in a daemon thread. A hang counts as dead.
-
-    A path under VOLUMES_ROOT must also BE a mountpoint. statvfs
-    answers for the filesystem that is behind the path at that moment.
-    When a share drops, macOS leaves the mountpoint behind as a normal
-    directory on the boot disk. Then statvfs succeeds immediately,
-    because it measured the boot volume. isdir agrees that the directory
-    is there. Seen live on 2026-08-24: Movies and TV Shows were out of
-    the mount table while both read as alive. The Plex refresh would
-    have scanned an empty tree and emptied the trash behind it. ismount
-    compares the device of the path with the device of its parent. Thus,
-    it costs 1 stat and answers the real question. It adds to the
-    timeout. It does not replace it. The watchdog catches a share that
-    is still mounted but wedged. This check does not.
+    A dead mount can hang a call instead of failing it. Thus, the
+    question runs in a daemon thread. A hang counts as False, and an
+    OSError counts as False.
     """
 
     result = {}
 
     def probe():
         try:
-            os.statvfs(path)
-            result["ok"] = mountpoint_ok(path)
+            result["ok"] = question(path)
         except OSError:
             result["ok"] = False
 
@@ -312,6 +299,64 @@ def volume_alive(path, timeout=10):
     thread.start()
     thread.join(timeout)
     return result.get("ok", False)
+
+
+def _mounted(path):
+    """Return True if the filesystem behind the path answers and is the mount.
+
+    A path under VOLUMES_ROOT must BE a mountpoint. statvfs answers for
+    the filesystem that is behind the path at that moment. When a share
+    drops, statvfs measures the boot volume and succeeds immediately.
+    ismount costs 1 stat and answers the real question (mountpoint_ok).
+    """
+
+    os.statvfs(path)
+    return mountpoint_ok(path)
+
+
+def _opens(path):
+    """Return True when the folder at the path opens. An OSError goes to the caller.
+
+    For the path of a file, the folder that holds the file opens. The
+    open is the test. The entries are not read, because the root of a
+    share can hold thousands of folders.
+    """
+
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    with os.scandir(folder):
+        return True
+
+
+def volume_mounted(path, timeout=10):
+    """Return True if the filesystem behind the path is mounted and answers.
+
+    This is the question of the remount. A volume that is mounted and
+    answers needs no remount, also when its folders do not open. A
+    force-unmount of such a volume breaks the Plex streams on it.
+    """
+
+    return _answer_in_time(_mounted, path, timeout)
+
+
+def volume_alive(path, timeout=10):
+    """Return True if the volume behind the path can be read in the timeout.
+
+    Invariant: a volume that this function calls alive can be read. The
+    volume must be mounted, it must answer, and the folder at the path
+    must open. For the path of a file, that is the folder of the file.
+
+    The stat calls of a mounted share can answer while no folder on it
+    opens. For example, macOS holds each open of a file on a network
+    volume while a privacy prompt waits on the screen. Then a job that
+    asks only the stat calls starts work that cannot read a file.
+
+    Without the mountpoint test, a dropped share reads as alive. The
+    Plex refresh would scan an empty tree and empty the trash behind it.
+    """
+
+    return _answer_in_time(
+        lambda folder: _mounted(folder) and _opens(folder), path, timeout
+    )
 
 
 def _monitored_paths(config):
@@ -333,7 +378,7 @@ def _monitored_paths(config):
 
 
 def missing_volumes(config):
-    """Return the mountpoints under /Volumes that must be present but do not respond."""
+    """Return the mountpoints under /Volumes that must be present but cannot be read."""
 
     missing = []
     checked = set()
@@ -737,6 +782,15 @@ def heal_mounts(dead_mounts, connection, config):
         if volume_alive(mount):
             connection.delete(cooldown_key)
             actions.append(f"{mount} came back on its own")
+            continue
+
+        # A share that is mounted and answers gets no remount. A remount
+        # does not remove the cause that keeps its folders closed. The
+        # force-unmount below would break the Plex streams on a healthy
+        # share. The health check reports the share.
+
+        if volume_mounted(mount):
+            connection.delete(cooldown_key)
             continue
 
         share = os.path.basename(mount)
@@ -2052,10 +2106,21 @@ def _worker_issues(entries, config):
 
 
 def _mount_issues(dead_mounts, config):
-    """Yield (condition, message) for each volume that is not mounted."""
+    """Yield (condition, message) for each volume that cannot be read.
+
+    A volume that is mounted but does not open is a different condition
+    from a volume that is gone. The message names what a person can do,
+    because Fitzflix cannot repair it."""
 
     for mount in dead_mounts:
-        yield f"mount:{mount}", f"Volume {mount} is not mounted or not responding"
+        if volume_mounted(mount):
+            yield f"unreadable:{mount}", (
+                f"Volume {mount} is mounted, but its folders do not open. "
+                f"A macOS privacy prompt on the screen of the server can cause "
+                f"this. Fitzflix does not remount the volume"
+            )
+        else:
+            yield f"mount:{mount}", f"Volume {mount} is not mounted or not responding"
 
 
 def _self_heal(config, redis, seen):

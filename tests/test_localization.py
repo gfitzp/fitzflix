@@ -830,6 +830,7 @@ def test_heal_mounts_remounts_with_cooldown(app, monkeypatch):
         "volume_alive",
         lambda mount, timeout=10: any(c[0] == "osascript" for c in commands),
     )
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
     monkeypatch.setitem(
         app.config, "MOUNT_URLS", {"Movies": "smb://user@nas.local/Movies"}
     )

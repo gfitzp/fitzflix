@@ -20,6 +20,7 @@ import shutil
 import traceback
 import zlib
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from flask import current_app
@@ -618,6 +619,26 @@ def save_failed_payload(library, id, tmdb_payload):
     return path
 
 
+@contextmanager
+def payload_apply(library, id, tmdb_payload):
+    """Save the payload when the apply inside this block raises.
+
+    Invariant: the text of an error names what failed. Only an error
+    from the apply of the payload saves the payload and blames it. The
+    note goes on the exception. Thus, the 1 error record of the driver
+    has the traceback and the path of the file. An error from a later
+    step, for example a rename on the library share, has its traceback
+    only."""
+
+    try:
+        yield
+    except Exception as error:
+        saved = save_failed_payload(library, id, tmdb_payload)
+        if saved:
+            error.add_note(f"TMDB payload that failed to apply saved to {saved}")
+        raise
+
+
 def _movie_folder(files):
     """Return the plain folder name of a movie from its file rows, for Radarr.
 
@@ -678,15 +699,20 @@ def _same_file(first, second):
         return False
 
 
-def _rename_movie_file(f, tmdb_id, probe=True):
+def _rename_movie_file(f, tmdb_id):
     """Move 1 library file of a refreshed movie to the name of its new details.
+
+    Invariant: a file that keeps its path touches nothing on the
+    library share. A nightly refresh applies hundreds of films, and
+    most of them keep their names. Thus, a share that cannot be read
+    stops only the files that must move.
 
     The file keeps its place if its untouched name no longer evaluates,
     if the new path is claimed, or if the move fails. The poster assets
     of a main feature go with it. Return True if the file moved on
     disk. The row commits right after the move. If that commit fails,
-    the file goes back to its old path. With probe False, the
-    caller probed the volumes already."""
+    the file goes back to its old path. Return VOLUME_DOWN if the file
+    must move and the library volume cannot be read."""
 
     # The filename plumbing lives in app.media.importing. The import is lazy.
     # Thus, the module import direction stays one-way.
@@ -731,6 +757,7 @@ def _rename_movie_file(f, tmdb_id, probe=True):
     old_directory = os.path.dirname(old_file)
     new_file = os.path.join(current_app.config["LIBRARY_DIR"], new_relative)
     new_directory = os.path.dirname(new_file)
+    moves = new_relative != f.file_path
 
     # A dropped share leaves its mountpoint as a plain folder on the boot
     # disk. Then neither path exists, and the row would move with no file.
@@ -739,7 +766,7 @@ def _rename_movie_file(f, tmdb_id, probe=True):
     # that check. A row with no local copy on a live volume still gets
     # its new name.
 
-    if probe and videos._dead_volumes([new_directory, old_directory]):
+    if moves and videos._dead_volumes([new_directory, old_directory]):
         current_app.logger.warning(
             f"'{f.basename}' (file #{f.id}) not renamed to '{new_relative}': "
             f"the library volume does not answer"
@@ -798,7 +825,8 @@ def _rename_movie_file(f, tmdb_id, probe=True):
         return False
 
     try:
-        makedirs_on_mounted_volume(new_directory)
+        if moves:
+            makedirs_on_mounted_volume(new_directory)
     except OSError as e:
         current_app.logger.warning(
             f"'{f.basename}' (file #{f.id}) not renamed to '{new_relative}': "
@@ -855,6 +883,12 @@ def _rename_movie_file(f, tmdb_id, probe=True):
                 )
             except OSError:
                 current_app.logger.error(traceback.format_exc())
+        return False
+
+    # The record of a file that keeps its path is stored now. Its folder
+    # has nothing to move and nothing to clear.
+
+    if not moves:
         return False
 
     # Move or delete the old local assets. The poster art of a folder
@@ -1056,10 +1090,12 @@ def _apply_movie_refresh(
             ).first()
             waits_for_the_name = holder is not None and holder.id == leaving.id
         movie = existing_movie
-        existing_movie.tmdb_movie_apply(tmdb_info, leaving=leaving)
-        db.session.commit()
+        with payload_apply(MOVIES, original_movie_id, tmdb_payload):
+            existing_movie.tmdb_movie_apply(tmdb_info, leaving=leaving)
+            db.session.commit()
     else:
-        movie.tmdb_movie_apply(tmdb_info)
+        with payload_apply(MOVIES, original_movie_id, tmdb_payload):
+            movie.tmdb_movie_apply(tmdb_info)
 
     if notify_if_missing and movie.tmdb_id == None:
         notify_admin("Added a movie without a TMDB ID", "no_tmdb_id", movie=movie)
@@ -1139,24 +1175,18 @@ def _apply_movie_refresh(
     files = File.query.filter_by(movie_id=updated_movie_id).all()
     renamed = False
 
-    # 1 volume probe for the apply, not 1 for each file while the title
-    # locks are held. The files of a movie share the library mount.
+    # Only a file that gets a new path asks if the volume can be read.
+    # The files of a movie share the library mount. Thus, the first
+    # answer of a dead volume ends the loop, and the title locks do not
+    # wait for 1 probe timeout for each file.
 
-    volume_down = bool(files) and bool(
-        videos._dead_volumes(
-            [current_app.config["MOVIE_LIBRARY"]]
-            + [
-                os.path.join(current_app.config["LIBRARY_DIR"], f.file_path)
-                for f in files
-            ]
-        )
-    )
-    for f in [] if volume_down else files:
-        outcome = _rename_movie_file(f, tmdb_id, probe=False)
+    volume_down = False
+    for f in files:
+        outcome = _rename_movie_file(f, tmdb_id)
         if outcome == VOLUME_DOWN:
             volume_down = True
-        else:
-            renamed = outcome or renamed
+            break
+        renamed = outcome or renamed
 
     # The record has the id of the payload now. The retry carries that
     # id. A job that searched by the title was queued with no id.
@@ -1239,7 +1269,7 @@ def apply_tmdb_refresh(
     (_movie_refresh_lock_resources). With notify_if_missing (used for new imports), Fitzflix
     sends an email if the movie still has no TMDB match after the
     payload is applied. A payload whose apply raises goes to a file
-    (save_failed_payload). With rematch, a payload clears the
+    (payload_apply). With rematch, a payload clears the
     detachment of the record. No payload leaves the record detached.
     """
 
@@ -1279,20 +1309,17 @@ def apply_tmdb_refresh(
                 ):
                     return False
             else:
-                record.tmdb_tv_apply(tmdb_info)
+                # The commit is in the block. A value of the payload that
+                # the database refuses fails there.
+
+                with payload_apply(library, id, tmdb_payload):
+                    record.tmdb_tv_apply(tmdb_info)
+                    db.session.commit()
 
             db.session.commit()
 
         except Exception:
-            saved = save_failed_payload(library, id, tmdb_payload)
-            current_app.logger.error(
-                traceback.format_exc()
-                + (
-                    f"TMDB payload that failed to apply saved to {saved}"
-                    if saved
-                    else ""
-                )
-            )
+            current_app.logger.error(traceback.format_exc())
             db.session.rollback()
             return False
 

@@ -21,7 +21,7 @@
 	<span class="badge text-bg-info me-1 mb-1" title="Archives that move to the key of their new name. A move from Deep Archive waits for a Bulk restore of up to 48 hours.">Archive moves pending: {{ health.archive_moves.count }}{% if health.archive_moves.oldest %}, oldest {{ relative_time(health.archive_moves.oldest) }}{% endif %}</span>
 	{% endif %}
 	{% for mount in health.missing_mounts %}
-	<span class="badge text-bg-danger me-1 mb-1">{{ mount }} not mounted</span>
+	<span class="badge text-bg-danger me-1 mb-1" title="The volume is not mounted, or its folders do not open">{{ mount }} not available</span>
 	{% endfor %}
 	{% for probe in health.probes %}
 	<span class="badge text-bg-{{ 'success' if probe.ok else 'danger' }} me-1 mb-1" title="{{ probe.detail }}">{{ probe.service }} {{ probe.latency_ms }} ms</span>

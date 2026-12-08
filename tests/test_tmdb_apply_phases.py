@@ -556,63 +556,6 @@ def test_a_movie_rename_on_a_dead_volume_books_the_apply_again(app, monkeypatch)
             job.delete()
 
 
-def test_a_movie_apply_probes_the_volume_once_before_any_stat(app, monkeypatch):
-    """The collision stat ran before the dead-volume probe (#575).
-
-    A hung share blocks that stat. Each file also probed on its own
-    while the title locks were held. Now 1 probe runs first."""
-
-    import app.metadata.tmdb_refresh as tmdb_refresh
-    import app.media.videos as videos
-
-    probes = []
-    monkeypatch.setattr(
-        videos, "_dead_volumes", lambda paths: probes.append(paths) or ["/Volumes/M"]
-    )
-    stats = []
-    real_exists = os.path.exists
-    monkeypatch.setattr(
-        tmdb_refresh.os.path,
-        "exists",
-        lambda path: stats.append(path) or real_exists(path),
-    )
-    renames = []
-    monkeypatch.setattr(
-        tmdb_refresh,
-        "_rename_movie_file",
-        lambda f, tmdb_id, probe=True: renames.append(f.id),
-    )
-    monkeypatch.setattr(tmdb_refresh, "_requeue_for_the_volume", lambda *a: None)
-    with app.app_context():
-        movie = make_movie("Probe Once", 1960)
-        for quality in ("DVD", "Bluray-1080p"):
-            file = make_movie_file(movie, quality)
-            file.untouched_basename = file.basename
-        db.session.commit()
-        locks = []
-        try:
-            tmdb_refresh._apply_movie_refresh(
-                movie,
-                "Refreshing 'Probe Once (1960)'",
-                None,
-                {"id": 779, "title": "Probe Once", "release_date": "1960-02-02"},
-                None,
-                False,
-                locks,
-            )
-        finally:
-            for lock in locks:
-                app.lock_manager.unlock(lock)
-    assert len(probes) == 1
-    assert renames == []
-
-    # The volume is dead. The apply itself makes no stat of a library
-    # path (#731). The rename is a fake here. The next test covers the
-    # stat of the rename.
-    library = app.config["LIBRARY_DIR"]
-    assert [path for path in stats if str(path).startswith(library)] == []
-
-
 def test_a_dead_volume_skips_the_collision_stat_of_a_rename(app, monkeypatch):
     """The probe of _rename_movie_file comes before os.path.exists (#575)."""
 
@@ -731,7 +674,7 @@ def test_a_rename_writes_none_of_the_import_lines(app, caplog):
 
         with caplog.at_level(logging.INFO, logger="app"):
             assert reconstruct_filename(file.id) == file.basename
-            assert _rename_movie_file(file, 4242, probe=False) is False
+            assert _rename_movie_file(file, 4242) is False
         quiet = [record.getMessage() for record in caplog.records]
         assert not [m for m in quiet if m.startswith(IMPORT_LINES)]
 
@@ -755,7 +698,7 @@ def test_a_rename_warning_names_the_reject_reason(app, caplog):
         db.session.commit()
 
         with caplog.at_level(logging.INFO, logger="app"):
-            assert _rename_movie_file(file, None, probe=False) is False
+            assert _rename_movie_file(file, None) is False
 
     assert (
         "'Yearless Tune - [DVD].mkv' no longer evaluates (no name format matches), "
@@ -908,7 +851,7 @@ def test_a_case_only_rename_onto_the_same_file_is_not_a_collision(app, monkeypat
         if not os.path.exists(new_path):
             os.link(old_path, new_path)
         try:
-            _rename_movie_file(file, None, probe=False)
+            _rename_movie_file(file, None)
             assert sent == []
             db.session.expire_all()
             assert db.session.get(File, file_id).file_path == new_relative

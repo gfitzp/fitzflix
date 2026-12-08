@@ -1059,6 +1059,7 @@ def test_heal_mounts_leaves_a_share_that_came_back_on_its_own(
 
     # The blip took no cooldown. A real death later is healed.
     monkeypatch.setattr(maintenance, "volume_alive", lambda mount, timeout=10: False)
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
     actions = maintenance.heal_mounts(["/Volumes/Movies"], app.redis, app.config)
     assert any(command[0] == "osascript" for command in calls)
 
