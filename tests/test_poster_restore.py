@@ -165,6 +165,6 @@ def test_the_nightly_task_checks_no_folder_on_a_volume_that_cannot_be_read(
 
         assert asked == [[app.config["MOVIE_LIBRARY"]]]
 
-    assert "cannot be read" in summary
+    assert "the volume /Volumes/Movies cannot be read" in summary
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert [r.getMessage() for r in warnings] == [summary]

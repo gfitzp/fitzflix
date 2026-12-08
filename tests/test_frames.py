@@ -3075,7 +3075,7 @@ def test_refresh_retires_no_frame_when_the_library_volume_cannot_be_read(
     assert not app.redis.hexists(POOL_KEY, dead_token)
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
-    assert "cannot be read" in warnings[0]
+    assert "the volume /Volumes/Movies cannot be read" in warnings[0]
 
 
 def test_extract_names_a_volume_that_cannot_be_read(app, monkeypatch, caplog):
@@ -3113,5 +3113,5 @@ def test_extract_names_a_volume_that_cannot_be_read(app, monkeypatch, caplog):
         assert list(frames.pool_entries()) == [kept_token]
 
     assert asked == [[source]]
-    assert "cannot be read" in caplog.text
+    assert "the volume /Volumes/Movies, which cannot be read" in caplog.text
     assert "duration" not in caplog.text

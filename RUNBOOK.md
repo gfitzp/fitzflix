@@ -251,7 +251,7 @@ To prevent this, look at the end of `logs/access.log` before a restart of the we
 
 ## A share is mounted, but its folders do not open
 
-You see a health mail with the text "is mounted, but its folders do not open". The System page shows the share as "not available". The jobs that must read the share wait.
+You see a health mail with the text "is mounted, but its folders do not open". The System page shows the share as "not available". The jobs that must read the share wait. The nightly poster check and the frame pool of the game do no work on that night, and each writes 1 line in the log.
 
 The usual cause is a macOS privacy prompt that waits on the screen of the server. macOS asks if an application can read files on a network volume. It asks again after an update of an application that has no developer signature, such as Sonarr or Radarr. While the prompt waits, macOS also holds each open of a file by the other programs. The questions that do not open a file still get an answer, so the share looks healthy.
 

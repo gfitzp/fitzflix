@@ -211,9 +211,10 @@ def reconcile_library_posters():
     task of the next night does the work."""
 
     with get_app().app_context():
-        if videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]]):
+        dead = videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]])
+        if dead:
             summary = (
-                "Custom posters: the library volume cannot be read. "
+                f"Custom posters: the volume {dead[0]} cannot be read. "
                 "No folder was checked"
             )
             current_app.logger.warning(summary)

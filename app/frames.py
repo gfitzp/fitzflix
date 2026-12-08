@@ -8,7 +8,8 @@ because the filename must never show the answer. A Redis hash maps
 each token to a movie. The images are in FRAME_POOL_DIR. Fitzflix
 serves them through an authenticated route, not through the public
 static path. The pool fills itself up to FRAME_POOL_SIZE. It retires
-at least FRAME_POOL_ROTATE entries each night. It retires every frame
+at least FRAME_POOL_ROTATE entries each night, but none on a night when
+the library volume cannot be read. It retires every frame
 that a player was dealt first, then the oldest frames. Thus, every
 film gets a turn. A film that was pooled for a long time gets a new
 frame. A played-out frame gives its slot to a frame that nobody saw.
@@ -295,6 +296,10 @@ def refresh_frame_pool_task():
     library cycles through. Each reviewer gets at least
     FRAME_POOL_MIN_RATED pooled frames from their own diary (limited by
     the number of their rated films). Thus, Easy mode never runs short.
+
+    Invariant: the pool loses a frame only when its replacement can be
+    extracted. On a night when the library volume cannot be read, the
+    task retires no frame and queues no extraction.
     """
 
     with app.app_context():
@@ -332,9 +337,10 @@ def refresh_frame_pool_task():
         # read, each extraction fails, and the pool only loses frames.
         # The prune above needs no library file.
 
-        if videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]]):
+        dead = videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]])
+        if dead:
             current_app.logger.warning(
-                "Frame pool: the library volume cannot be read. No frame "
+                f"Frame pool: the volume {dead[0]} cannot be read. No frame "
                 "was retired and no extraction was queued"
             )
             return {"pooled": len(valid), "queued": 0}
@@ -518,13 +524,15 @@ def extract_frame_task(movie_id):
         file, _ = best
         source = os.path.join(current_app.config["LIBRARY_DIR"], file.file_path)
 
-        # The log must name the volume, not the film. ffprobe waits for
-        # its full time limit on a file that does not open.
+        # The log must name the volume as the cause, not the film.
+        # ffprobe waits for its full time limit on a file that does not
+        # open.
 
-        if videos._dead_volumes([source]):
+        dead = videos._dead_volumes([source])
+        if dead:
             current_app.logger.info(
-                f"'{file.basename}' is on a volume that cannot be read. "
-                "No frame was extracted"
+                f"'{file.basename}' is on the volume {dead[0]}, which cannot "
+                "be read. No frame was extracted"
             )
             return False
 
