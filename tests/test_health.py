@@ -979,3 +979,54 @@ def test_the_system_health_reads_the_supervisor_status_once(app, monkeypatch):
     with app.app_context():
         maintenance.system_health(app)
     assert calls == [1]
+
+
+def test_the_health_run_mails_an_unreadable_share_and_does_not_remount_it(
+    app, monkeypatch, health_env
+):
+    """The whole run of health_probe: 1 mail, 1 stored condition, no heal action."""
+
+    import subprocess as subprocess_module
+
+    monkeypatch.setitem(app.config, "MOVIE_LIBRARY", "/Volumes/GhostShare/Movies")
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"GhostShare": "nfs://nas.test/G"})
+    state = {"alive": False}
+    monkeypatch.setattr(
+        maintenance,
+        "volume_alive",
+        lambda mount, timeout=10: state["alive"] or "GhostShare" not in mount,
+    )
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: True)
+    ran = []
+    real_run = subprocess_module.run
+
+    def recorded(command, **kwargs):
+        ran.append(command)
+        if command[0] in ("diskutil", "osascript"):
+            return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(maintenance.subprocess, "run", recorded)
+    message = (
+        "Volume /Volumes/GhostShare is mounted, but its folders do not open. "
+        "A macOS privacy prompt on the screen of the server can cause this. "
+        "Fitzflix does not remount the volume"
+    )
+
+    (mail,) = health_env.run()
+    stored = {
+        key.decode(): value.decode()
+        for key, value in app.redis.hgetall(maintenance.ISSUES_KEY).items()
+    }
+    assert stored["unreadable:/Volumes/GhostShare"] == message
+    assert "mount:/Volumes/GhostShare" not in stored
+    assert f"  - {message}" in mail["body"].split("\n")
+    assert "GhostShare" not in mail["body"].partition("Self-healing:")[2]
+
+    # The run in the middle is silent. Then the prompt is answered, and
+    # the next run reports the recovery.
+    assert health_env.run() == []
+    state["alive"] = True
+    (mail,) = health_env.run()
+    assert message in mail["body"].partition("Recovered:")[2]
+    assert not [command for command in ran if command[0] in ("diskutil", "osascript")]

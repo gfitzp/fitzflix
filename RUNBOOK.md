@@ -258,6 +258,7 @@ The usual cause is a macOS privacy prompt that waits on the screen of the server
 1. Open the screen of the server, for example with Screen Sharing.
 2. Find the prompt and answer it.
 3. Do nothing more. The jobs that waited continue, and a second health mail says that the share recovered.
+4. If the prompt waited for more than 6 hours, look in the log for "the library volume was not available for the rename". The rename of a refreshed film stops after 6 hours. Refresh the TMDB data of each film that the log names.
 
 Fitzflix does not remount a share in this condition. A remount does not remove the prompt, and it breaks the Plex streams from the share.
 

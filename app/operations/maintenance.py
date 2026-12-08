@@ -279,26 +279,54 @@ def mountpoint_ok(path):
     return not path.startswith(VOLUMES_ROOT + os.sep) or os.path.ismount(path)
 
 
+# The probe that runs now for each question and path. A caller that
+# comes while a probe runs takes the answer of that probe.
+
+_probes = {}
+_probes_lock = threading.Lock()
+
+
 def _answer_in_time(question, path, timeout):
     """Return the answer of a filesystem question, or False after the timeout.
 
     A dead mount can hang a call instead of failing it. Thus, the
     question runs in a daemon thread. A hang counts as False, and an
     OSError counts as False.
+
+    Invariant: 1 process has at most 1 thread for each question and
+    path. A call that hangs does not end. Without the limit, each probe
+    of a held volume leaves 1 more thread, and each caller waits for the
+    full timeout. A caller that finds a probe in progress waits only
+    for the rest of the timeout of that probe. Thus, a probe that is
+    older than the timeout answers False immediately.
     """
 
-    result = {}
+    key = (question, path)
+    with _probes_lock:
+        probe = _probes.get(key)
+        if probe is None or not probe["thread"].is_alive():
+            probe = {"started": time.monotonic()}
 
-    def probe():
-        try:
-            result["ok"] = question(path)
-        except OSError:
-            result["ok"] = False
+            def run(answer=probe):
+                try:
+                    answer["ok"] = question(path)
+                except OSError:
+                    answer["ok"] = False
+                finally:
+                    # Only a probe that runs stays in the table.
 
-    thread = threading.Thread(target=probe, daemon=True)
-    thread.start()
-    thread.join(timeout)
-    return result.get("ok", False)
+                    with _probes_lock:
+                        if _probes.get(key) is answer:
+                            del _probes[key]
+
+            probe["thread"] = threading.Thread(target=run, daemon=True)
+            _probes[key] = probe
+            probe["thread"].start()
+
+    remaining = timeout - (time.monotonic() - probe["started"])
+    if remaining > 0:
+        probe["thread"].join(remaining)
+    return probe.get("ok", False)
 
 
 def _mounted(path):
@@ -322,9 +350,18 @@ def _opens(path):
     share can hold thousands of folders.
     """
 
-    folder = path if os.path.isdir(path) else os.path.dirname(path)
-    with os.scandir(folder):
-        return True
+    try:
+        with os.scandir(path):
+            return True
+    except NotADirectoryError:
+        with os.scandir(os.path.dirname(path)):
+            return True
+
+
+def _readable(path):
+    """Return True if the volume behind the path is mounted and the folder opens."""
+
+    return _mounted(path) and _opens(path)
 
 
 def volume_mounted(path, timeout=10):
@@ -354,9 +391,7 @@ def volume_alive(path, timeout=10):
     Plex refresh would scan an empty tree and empty the trash behind it.
     """
 
-    return _answer_in_time(
-        lambda folder: _mounted(folder) and _opens(folder), path, timeout
-    )
+    return _answer_in_time(_readable, path, timeout)
 
 
 def _monitored_paths(config):
@@ -394,11 +429,15 @@ def missing_volumes(config):
     return sorted(missing)
 
 
-def disk_health(config):
-    """Report the usage of each distinct volume behind the directories of the app."""
+def disk_health(config, dead_mounts=None):
+    """Report the usage of each distinct volume behind the directories of the app.
+
+    dead_mounts is the answer of missing_volumes, if the caller has it
+    already. Each probe of a held volume can take its full timeout."""
 
     alert_free_bytes = get_setting("DISK_ALERT_FREE_GB", config) * 1024**3
-    dead_mounts = missing_volumes(config)
+    if dead_mounts is None:
+        dead_mounts = missing_volumes(config)
     volumes = {}
     for path in _monitored_paths(config):
         # A dead network mount can hang stat calls. Report it through
@@ -787,9 +826,11 @@ def heal_mounts(dead_mounts, connection, config):
         # A share that is mounted and answers gets no remount. A remount
         # does not remove the cause that keeps its folders closed. The
         # force-unmount below would break the Plex streams on a healthy
-        # share. The health check reports the share.
+        # share. The health check reports the share. 1 slow answer must
+        # not unmount a share. Thus, a second question gives a failed
+        # answer a new probe, and it gives a slow answer more time.
 
-        if volume_mounted(mount):
+        if volume_mounted(mount) or volume_mounted(mount, timeout=20):
             connection.delete(cooldown_key)
             continue
 
@@ -946,6 +987,10 @@ def system_health(flask_app):
     # /system/metrics renders this too.
 
     status = _supervisor_status(flask_app.config)
+
+    # 1 probe of the volumes for each render, for the same reason.
+
+    missing_mounts = missing_volumes(flask_app.config)
     return {
         "redis_ms": redis_ms,
         "db_ms": db_ms,
@@ -953,8 +998,8 @@ def system_health(flask_app):
             flask_app.redis,
             expected_workers(flask_app.config, flask_app.redis, status=status),
         ),
-        "disks": disk_health(flask_app.config),
-        "missing_mounts": missing_volumes(flask_app.config),
+        "disks": disk_health(flask_app.config, missing_mounts),
+        "missing_mounts": missing_mounts,
         "backup": backup_health(flask_app.config),
         "observer": observer_health(
             flask_app.redis,

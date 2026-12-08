@@ -624,11 +624,11 @@ def payload_apply(library, id, tmdb_payload):
     """Save the payload when the apply inside this block raises.
 
     Invariant: the text of an error names what failed. Only an error
-    from the apply of the payload saves the payload and blames it. The
-    note goes on the exception. Thus, the 1 error record of the driver
-    has the traceback and the path of the file. An error from a later
-    step, for example a rename on the library share, has its traceback
-    only."""
+    from a step that reads the payload or stores its values saves the
+    payload and blames it. The note goes on the exception. Thus, the 1
+    error record of the driver has the traceback and the path of the
+    file. An error from a later step, for example a rename on the
+    library share, has its traceback only."""
 
     try:
         yield
@@ -682,7 +682,7 @@ def _follow_rename_in_radarr(old_tmdb_id, new_tmdb_id, new_folder):
     )
 
 
-# _rename_movie_file gives this when the library volume does not answer.
+# _rename_movie_file gives this when the library volume cannot be read.
 # The apply then books itself again. Before, the folder
 # kept the old title until TMDB changed the film again.
 
@@ -769,7 +769,7 @@ def _rename_movie_file(f, tmdb_id):
     if moves and videos._dead_volumes([new_directory, old_directory]):
         current_app.logger.warning(
             f"'{f.basename}' (file #{f.id}) not renamed to '{new_relative}': "
-            f"the library volume does not answer"
+            f"the library volume cannot be read"
         )
         return VOLUME_DOWN
 
@@ -1044,12 +1044,13 @@ def _apply_movie_refresh(
         and movie.tmdb_id == existing_movie.tmdb_id
     ):
         existing_movie.chosen_title = movie.chosen_title
-    renamed_to.drop_the_selection_of_an_other_film(tmdb_info)
-    names = (
-        [canonical_movie_name(tmdb_info, renamed_to.year, renamed_to.chosen_title)]
-        if tmdb_info
-        else []
-    )
+    with payload_apply(MOVIES, original_movie_id, tmdb_payload):
+        renamed_to.drop_the_selection_of_an_other_film(tmdb_info)
+        names = (
+            [canonical_movie_name(tmdb_info, renamed_to.year, renamed_to.chosen_title)]
+            if tmdb_info
+            else []
+        )
     for resource in _movie_refresh_lock_resources(movie, existing_movie, names=names):
         lock = current_app.lock_manager.lock(
             resource, current_app.config["SQL_TASK_TIMEOUT"] * 1000
@@ -1094,8 +1095,12 @@ def _apply_movie_refresh(
             existing_movie.tmdb_movie_apply(tmdb_info, leaving=leaving)
             db.session.commit()
     else:
+        # The flush is in the block. A value of the payload that the
+        # database refuses fails there, not at a later query.
+
         with payload_apply(MOVIES, original_movie_id, tmdb_payload):
             movie.tmdb_movie_apply(tmdb_info)
+            db.session.flush()
 
     if notify_if_missing and movie.tmdb_id == None:
         notify_admin("Added a movie without a TMDB ID", "no_tmdb_id", movie=movie)
@@ -1278,7 +1283,10 @@ def apply_tmdb_refresh(
         try:
             tmdb_info = None
             if tmdb_payload:
-                tmdb_info = json.loads(zlib.decompress(tmdb_payload).decode("utf-8"))
+                with payload_apply(library, id, tmdb_payload):
+                    tmdb_info = json.loads(
+                        zlib.decompress(tmdb_payload).decode("utf-8")
+                    )
 
             # The record can be detached from TMDB after the payload fetch.
 
