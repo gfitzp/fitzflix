@@ -259,6 +259,23 @@ def mounted_share(monkeypatch, tmp_path):
     return str(share)
 
 
+@pytest.fixture
+def probe_clock(monkeypatch):
+    """Give the probes a clock that only the test moves."""
+
+    import time
+    import types
+
+    import app.operations.maintenance as maintenance
+
+    clock = types.SimpleNamespace(now=1000.0)
+    fake = types.SimpleNamespace(
+        monotonic=lambda: clock.now, time=time.time, sleep=lambda seconds: None
+    )
+    monkeypatch.setattr(maintenance, "time", fake)
+    return clock
+
+
 def test_a_mounted_volume_whose_folder_does_not_open_is_not_alive(
     mounted_share, monkeypatch
 ):
@@ -337,8 +354,81 @@ def test_a_held_open_keeps_1_thread_and_the_next_probe_does_not_wait(
     assert [path for question, path in maintenance._probes] == []
 
 
-def test_a_probe_that_never_returns_is_given_up(mounted_share, monkeypatch):
+def test_a_probe_that_never_returns_is_given_up(
+    mounted_share, probe_clock, monkeypatch
+):
     """A held call that stayed made the volume read as dead until a restart."""
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
+
+        # The volume can be read again, but the first call does not return.
+        monkeypatch.setattr(maintenance.os, "scandir", real_scandir)
+        probe_clock.now += maintenance.PROBE_RETRY_SECONDS - 1
+        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
+        probe_clock.now += 2
+        assert maintenance.volume_alive(mounted_share, timeout=5) is True
+        assert maintenance.volume_alive(mounted_share, timeout=5) is True
+    finally:
+        released.set()
+
+
+def test_each_give_up_of_a_held_probe_doubles_the_wait_for_the_next(
+    mounted_share, probe_clock, monkeypatch
+):
+    """A hold of 10 hours left 600 threads that hang for each share and process."""
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    monkeypatch.setattr(maintenance, "PROBE_RETRY_LIMIT_SECONDS", 200)
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    key = (maintenance._readable, mounted_share)
+
+    def probe_after(seconds):
+        probe_clock.now += seconds
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        return maintenance._probes[key]
+
+    try:
+        first = probe_after(0)
+        assert probe_after(59) is first
+        second = probe_after(2)
+        assert second is not first
+        assert probe_after(119) is second
+        third = probe_after(2)
+        assert third is not second
+
+        # The limit stops the growth of the wait.
+        assert probe_after(199) is third
+        fourth = probe_after(2)
+        assert fourth is not third
+        assert probe_after(199) is fourth
+        assert probe_after(2) is not fourth
+    finally:
+        released.set()
+
+
+def test_a_probe_that_returns_starts_the_wait_from_the_first_value_again(
+    mounted_share, probe_clock, monkeypatch
+):
+    """The longer wait is only for a hold that has not ended."""
 
     import time
 
@@ -351,19 +441,90 @@ def test_a_probe_that_never_returns_is_given_up(mounted_share, monkeypatch):
         released.wait(30)
         return real_scandir(path)
 
-    monkeypatch.setattr(maintenance, "PROBE_RETRY_SECONDS", 0.3)
     monkeypatch.setattr(maintenance.os, "scandir", held)
+    key = (maintenance._readable, mounted_share)
     try:
-        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
-
-        # The volume can be read again, but the first call does not return.
-        monkeypatch.setattr(maintenance.os, "scandir", real_scandir)
-        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
-        time.sleep(0.35)
-        assert maintenance.volume_alive(mounted_share, timeout=5) is True
-        assert maintenance.volume_alive(mounted_share, timeout=5) is True
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        probe_clock.now += maintenance.PROBE_RETRY_SECONDS + 1
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        assert maintenance._probes[key]["retry"] == 2 * maintenance.PROBE_RETRY_SECONDS
     finally:
         released.set()
+
+    deadline = time.monotonic() + 5
+    while key in maintenance._probes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert key not in maintenance._probes
+
+    released.clear()
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        assert maintenance._probes[key]["retry"] == maintenance.PROBE_RETRY_SECONDS
+    finally:
+        released.set()
+
+
+def test_a_remount_is_not_judged_by_a_probe_of_the_old_mount(
+    app, mounted_share, probe_clock, monkeypatch
+):
+    """A call that hung before the remount made a good remount read as still dead."""
+
+    import subprocess as subprocess_module
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    def fake_run(command, **kwargs):
+        if command[0] == "osascript":
+            # The new mount opens. The call on the old mount stays.
+            monkeypatch.setattr(maintenance.os, "scandir", real_scandir)
+        return subprocess_module.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setitem(app.config, "MOUNT_URLS", {"Movies": "nfs://nas.test/Movies"})
+    monkeypatch.setattr(maintenance, "volume_mounted", lambda mount, timeout=10: False)
+    monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.01) is False
+        probe_clock.now += 30
+        actions = maintenance.heal_mounts([mounted_share], app.redis, app.config)
+    finally:
+        released.set()
+
+    assert actions == [f"remounted {mounted_share}"]
+
+
+def test_only_the_probes_of_the_mount_are_given_up(tmp_path):
+    """The remount of 1 share must not start a second probe of an other share."""
+
+    import app.operations.maintenance as maintenance
+
+    mount = str(tmp_path / "Movies")
+    kept = [
+        (maintenance._readable, str(tmp_path / "Movies 2")),
+        (maintenance._mounted, str(tmp_path / "TV Shows")),
+    ]
+    dropped = [
+        (maintenance._readable, mount),
+        (maintenance._mounted, mount),
+        (maintenance._readable, os.path.join(mount, "A Film (2001)")),
+    ]
+    with maintenance._probes_lock:
+        for key in kept + dropped:
+            maintenance._probes[key] = {"started": 0, "retry": 60}
+    try:
+        maintenance._forget_probes(mount)
+        assert [key for key in kept + dropped if key in maintenance._probes] == kept
+    finally:
+        with maintenance._probes_lock:
+            for key in kept:
+                maintenance._probes.pop(key, None)
 
 
 def test_a_late_caller_of_a_slow_probe_has_its_own_full_timeout(
