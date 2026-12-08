@@ -133,3 +133,38 @@ def test_the_nightly_task_has_a_cron_row_and_the_restore_a_queue(app):
     assert [row["cron"] for row in rows if row["func"] == name] == ["55 5 * * *"]
     assert TASKS[name].queue == "maintenance"
     assert TASKS["app.media.custom_artwork.restore_folder_poster"].queue == "request"
+
+
+def test_the_nightly_task_checks_no_folder_on_a_volume_that_cannot_be_read(
+    app, monkeypatch, caplog
+):
+    """Each folder of a share that did not open gave 1 warning, to the time limit."""
+
+    import logging
+
+    import app.media.custom_artwork as custom_artwork
+    import app.media.videos as videos
+
+    asked = []
+
+    def dead(paths):
+        asked.append(list(paths))
+        return ["/Volumes/Movies"]
+
+    def no_folder(dirname):
+        raise AssertionError("the task touched a folder of the volume")
+
+    monkeypatch.setattr(videos, "_dead_volumes", dead)
+    monkeypatch.setattr(custom_artwork, "_restore_folder", no_folder)
+
+    with app.app_context():
+        _folder_without_a_copy(app, "Closed Share", 1999)
+        _folder_without_a_copy(app, "Closed Share 2", 2000)
+        with caplog.at_level(logging.INFO):
+            summary = custom_artwork.reconcile_library_posters()
+
+        assert asked == [[app.config["MOVIE_LIBRARY"]]]
+
+    assert "cannot be read" in summary
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.getMessage() for r in warnings] == [summary]

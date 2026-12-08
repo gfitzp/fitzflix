@@ -33,6 +33,7 @@ from werkzeug.local import LocalProxy
 
 from app.tasks import enqueue_task
 from app import db, get_app
+from app.media import videos
 from app.media.file_ranking import MOVIE_BEST_ORDER
 from app.models import File, Movie, RefQuality
 from app.models import UserMovieReview
@@ -326,6 +327,18 @@ def refresh_frame_pool_task():
                 f"Frame pool: removed {unpooled} image(s) that no entry names"
             )
 
+        # The rotation below retires frames now. The extractions replace
+        # them later, from the library files. On a volume that cannot be
+        # read, each extraction fails, and the pool only loses frames.
+        # The prune above needs no library file.
+
+        if videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]]):
+            current_app.logger.warning(
+                "Frame pool: the library volume cannot be read. No frame "
+                "was retired and no extraction was queued"
+            )
+            return {"pooled": len(valid), "queued": 0}
+
         pooled = len(valid)
         pooled_movies = {entry["movie_id"] for entry in valid.values()}
         size = current_app.config["FRAME_POOL_SIZE"]
@@ -504,6 +517,17 @@ def extract_frame_task(movie_id):
             return False
         file, _ = best
         source = os.path.join(current_app.config["LIBRARY_DIR"], file.file_path)
+
+        # The log must name the volume, not the film. ffprobe waits for
+        # its full time limit on a file that does not open.
+
+        if videos._dead_volumes([source]):
+            current_app.logger.info(
+                f"'{file.basename}' is on a volume that cannot be read. "
+                "No frame was extracted"
+            )
+            return False
+
         duration = _probe_duration(source)
         if not duration or duration <= 0:
             current_app.logger.info(

@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session as OrmSession
 
 from app.models import File
 from app import get_app
+from app.media import videos
 from app.tasks import enqueue_task
 from app import db
 from app.models import Movie
@@ -203,9 +204,21 @@ def reconcile_library_posters():
     webhook. Radarr deletes the copy of a folder when the movie file
     that it linked the copy to goes missing, after a rip upgrade. A
     folder that holds poster art changes nothing. A folder that is not
-    on disk is skipped. Return a summary."""
+    on disk is skipped. Return a summary.
+
+    Invariant: a volume that cannot be read gets 1 line in the log, not
+    1 failure for each folder. The health check reports the volume. The
+    task of the next night does the work."""
 
     with get_app().app_context():
+        if videos._dead_volumes([current_app.config["MOVIE_LIBRARY"]]):
+            summary = (
+                "Custom posters: the library volume cannot be read. "
+                "No folder was checked"
+            )
+            current_app.logger.warning(summary)
+            return summary
+
         checked = restored = 0
         for dirname in _poster_folders():
             checked += 1

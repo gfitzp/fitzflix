@@ -3022,3 +3022,96 @@ def test_refresh_removes_the_old_images_that_the_pool_does_not_name(app):
         assert os.path.exists(frame_path(kept_token))
         os.remove(new_orphan)
         os.remove(other)
+
+
+def test_refresh_retires_no_frame_when_the_library_volume_cannot_be_read(
+    app, monkeypatch, caplog
+):
+    """A night with a share that did not open cost the pool 60 frames.
+
+    The rotation retired the frames. Each extraction that must replace
+    them failed. The prune of a dead entry needs no library file, and
+    it still runs."""
+
+    import logging
+
+    import app.media.videos as videos
+    from app import db
+    from app.frames import POOL_KEY, refresh_frame_pool_task
+
+    monkeypatch.setitem(app.config, "FRAME_POOL_SIZE", 2)
+    monkeypatch.setitem(app.config, "FRAME_POOL_ROTATE", 1)
+
+    with app.app_context():
+        old = make_movie("Frame Closed Oldest", 1990)
+        make_movie_file(old, "Bluray-1080p")
+        young = make_movie("Frame Closed Younger", 1991)
+        make_movie_file(young, "Bluray-1080p")
+        fileless = make_movie("Frame Closed Fileless", 1992)
+        db.session.commit()
+        old_id, young_id, fileless_id = old.id, young.id, fileless.id
+
+    old_token = seed_frame(app, old_id, extracted_at=100)
+    young_token = seed_frame(app, young_id, extracted_at=200)
+    dead_token = seed_frame(app, fileless_id, extracted_at=300)
+
+    asked = []
+
+    def dead(paths):
+        asked.append(list(paths))
+        return ["/Volumes/Movies"]
+
+    monkeypatch.setattr(videos, "_dead_volumes", dead)
+
+    with app.app_context():
+        with caplog.at_level(logging.INFO):
+            summary = refresh_frame_pool_task()
+        assert summary == {"pooled": 2, "queued": 0}
+        assert asked == [[app.config["MOVIE_LIBRARY"]]]
+        assert app.transcode_queue.get_job_ids() == []
+
+    assert app.redis.hexists(POOL_KEY, old_token)
+    assert app.redis.hexists(POOL_KEY, young_token)
+    assert not app.redis.hexists(POOL_KEY, dead_token)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "cannot be read" in warnings[0]
+
+
+def test_extract_names_a_volume_that_cannot_be_read(app, monkeypatch, caplog):
+    """The log said that the film had no duration, after a wait of 60 seconds."""
+
+    import logging
+
+    import app.frames as frames
+    import app.media.videos as videos
+    from app import db
+
+    with app.app_context():
+        movie = make_movie("Frame Closed Source", 1994)
+        file = make_movie_file(movie, "Bluray-1080p")
+        db.session.commit()
+        movie_id = movie.id
+        source = os.path.join(app.config["LIBRARY_DIR"], file.file_path)
+
+    kept_token = seed_frame(app, movie_id)
+    asked = []
+
+    def dead(paths):
+        asked.append(list(paths))
+        return ["/Volumes/Movies"]
+
+    def no_probe(path):
+        raise AssertionError("the task opened a file of the volume")
+
+    monkeypatch.setattr(videos, "_dead_volumes", dead)
+    monkeypatch.setattr(frames, "_probe_duration", no_probe)
+
+    with app.app_context():
+        with caplog.at_level(logging.INFO):
+            assert frames.extract_frame_task(movie_id) is False
+        assert list(frames.pool_entries()) == [kept_token]
+
+    assert asked == [[source]]
+    assert "cannot be read" in caplog.text
+    assert "duration" not in caplog.text
