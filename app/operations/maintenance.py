@@ -280,10 +280,13 @@ def mountpoint_ok(path):
 
 
 # The probe that runs now for each question and path. A caller that
-# comes while a probe runs takes the answer of that probe.
+# comes while a probe runs takes the answer of that probe. A probe that
+# is older than PROBE_RETRY_SECONDS is given up, and the next caller
+# starts a new one.
 
 _probes = {}
 _probes_lock = threading.Lock()
+PROBE_RETRY_SECONDS = 60
 
 
 def _answer_in_time(question, path, timeout):
@@ -293,19 +296,29 @@ def _answer_in_time(question, path, timeout):
     question runs in a daemon thread. A hang counts as False, and an
     OSError counts as False.
 
-    Invariant: 1 process has at most 1 thread for each question and
-    path. A call that hangs does not end. Without the limit, each probe
-    of a held volume leaves 1 more thread, and each caller waits for the
-    full timeout. A caller that finds a probe in progress waits only
-    for the rest of the timeout of that probe. Thus, a probe that is
-    older than the timeout answers False immediately.
+    Invariant: 1 process starts at most 1 thread in each
+    PROBE_RETRY_SECONDS for each question and path. A call that hangs
+    can stay for hours. Without the limit, each probe of a held volume
+    leaves 1 more thread, and each caller waits for the full timeout.
+
+    A caller that finds a probe in progress takes the answer of that
+    probe. If the probe is younger than the timeout, the caller waits
+    for its own full timeout. If the probe is older, the answer is False
+    immediately. A probe that is older than PROBE_RETRY_SECONDS is given
+    up. Thus, a call that never returns cannot make the volume read as
+    dead until the process restarts.
     """
 
     key = (question, path)
     with _probes_lock:
         probe = _probes.get(key)
-        if probe is None or not probe["thread"].is_alive():
-            probe = {"started": time.monotonic()}
+        now = time.monotonic()
+        if (
+            probe is None
+            or not probe["thread"].is_alive()
+            or now - probe["started"] > PROBE_RETRY_SECONDS
+        ):
+            probe = {"started": now}
 
             def run(answer=probe):
                 try:
@@ -323,9 +336,8 @@ def _answer_in_time(question, path, timeout):
             _probes[key] = probe
             probe["thread"].start()
 
-    remaining = timeout - (time.monotonic() - probe["started"])
-    if remaining > 0:
-        probe["thread"].join(remaining)
+    if now - probe["started"] < timeout:
+        probe["thread"].join(timeout)
     return probe.get("ok", False)
 
 

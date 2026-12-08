@@ -337,6 +337,68 @@ def test_a_held_open_keeps_1_thread_and_the_next_probe_does_not_wait(
     assert [path for question, path in maintenance._probes] == []
 
 
+def test_a_probe_that_never_returns_is_given_up(mounted_share, monkeypatch):
+    """A held call that stayed made the volume read as dead until a restart."""
+
+    import time
+
+    import app.operations.maintenance as maintenance
+
+    released = threading.Event()
+    real_scandir = os.scandir
+
+    def held(path):
+        released.wait(30)
+        return real_scandir(path)
+
+    monkeypatch.setattr(maintenance, "PROBE_RETRY_SECONDS", 0.3)
+    monkeypatch.setattr(maintenance.os, "scandir", held)
+    try:
+        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
+
+        # The volume can be read again, but the first call does not return.
+        monkeypatch.setattr(maintenance.os, "scandir", real_scandir)
+        assert maintenance.volume_alive(mounted_share, timeout=0.1) is False
+        time.sleep(0.35)
+        assert maintenance.volume_alive(mounted_share, timeout=5) is True
+        assert maintenance.volume_alive(mounted_share, timeout=5) is True
+    finally:
+        released.set()
+
+
+def test_a_late_caller_of_a_slow_probe_has_its_own_full_timeout(
+    mounted_share, monkeypatch
+):
+    """The timeout of a caller counted from the start of the probe of an other caller."""
+
+    import time
+
+    import app.operations.maintenance as maintenance
+
+    real_scandir = os.scandir
+
+    def slow(path):
+        time.sleep(1.2)
+        return real_scandir(path)
+
+    monkeypatch.setattr(maintenance.os, "scandir", slow)
+    answers = {}
+    first = threading.Thread(
+        target=lambda: answers.update(
+            first=maintenance.volume_alive(mounted_share, timeout=0.4)
+        )
+    )
+    first.start()
+
+    # The second caller comes after 0.6 seconds. The probe answers after
+    # 1.2 seconds. That is in the timeout of the second caller, but after
+    # 1.0 seconds from the start of the probe.
+    time.sleep(0.6)
+    answers["second"] = maintenance.volume_alive(mounted_share, timeout=1.0)
+    first.join(5)
+    assert answers == {"first": False, "second": True}
+
+
 def test_2_callers_at_the_same_time_get_the_answer_of_1_probe(
     mounted_share, monkeypatch
 ):
