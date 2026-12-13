@@ -500,6 +500,42 @@ def test_tv_page_meta_line(app, admin_client):
     assert page.index("26 seasons") < page.index("A Time Lord wanders")
 
 
+def test_tv_page_links_to_the_imdb_and_tmdb_pages_of_the_series(app, admin_client):
+    """Link the series page to the IMDb page and the TMDB series page.
+
+    The TMDB address is the series address, not the film address."""
+
+    with app.app_context():
+        series = make_tv_series("Doctor Who (1963)", tmdb_id=121, imdb_id="tt0056751")
+        db.session.commit()
+        series_id = series.id
+
+    page = admin_client.get(f"/tv/{series_id}").get_data(as_text=True)
+    assert 'href="https://www.imdb.com/title/tt0056751"' in page
+    assert 'href="https://www.themoviedb.org/tv/121"' in page
+    assert "themoviedb.org/movie/" not in page
+
+
+def test_tv_page_links_only_to_the_pages_that_the_series_has(app, admin_client):
+    """Show the TMDB link alone for a series with no IMDb id.
+
+    A series with no id of the two shows no link."""
+
+    with app.app_context():
+        no_imdb = make_tv_series("Building Cars Live", tmdb_id=86008, imdb_id="")
+        no_ids = make_tv_series("Washington Capitals")
+        db.session.commit()
+        no_imdb_id, no_ids_id = no_imdb.id, no_ids.id
+
+    page = admin_client.get(f"/tv/{no_imdb_id}").get_data(as_text=True)
+    assert 'href="https://www.themoviedb.org/tv/86008"' in page
+    assert "imdb.com/title/" not in page
+
+    page = admin_client.get(f"/tv/{no_ids_id}").get_data(as_text=True)
+    assert "themoviedb.org/tv/" not in page
+    assert "imdb.com/title/" not in page
+
+
 def test_tv_page_never_gives_a_content_rating_the_mpaa_look(app, admin_client):
     """Keep the plain box on a series even when TMDB stores an MPAA value.
 
