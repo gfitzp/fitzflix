@@ -34,7 +34,7 @@ from app.tasks import enqueue_task
 from app import db, get_app
 from app.cache import MISS, cached_json
 from app.metadata.tmdb_apply import tmdb_json_or
-from app.models import CatalogExclusion, Movie
+from app.models import CatalogExclusion, Movie, TVSeries
 
 # Wikidata models Criterion spine numbers as property P12279, TMDB movie
 # ids as P4947, and publication dates as P577. The query takes the
@@ -496,6 +496,64 @@ def assign_criterion_release(movie, by_tmdb_id, by_title_year):
     return True
 
 
+def criterion_series_lookup(releases):
+    """Return {TMDB TV id: release} for the releases that are TV series."""
+
+    lookup = {}
+    for release in releases:
+        if release.get("tmdb_tv_id"):
+            lookup.setdefault(release["tmdb_tv_id"], release)
+    return lookup
+
+
+def assign_criterion_series(series, by_tv_id, previous_tmdb_id=None):
+    """Record the Criterion release of a TV series if the TMDB id matches.
+
+    The spine number fills only an empty field. Thus, a number that an
+    admin typed stays, and so do the 3 fields of the disc. The page id is
+    not in the form. Thus, it always comes from the release.
+
+    previous_tmdb_id is the id that the series had before a new match.
+    The spine of that release belongs to a different series. Thus, it
+    goes first. Return True if a release matches."""
+
+    previous = by_tv_id.get(previous_tmdb_id)
+    if (
+        previous is not None
+        and previous_tmdb_id != series.tmdb_id
+        and series.criterion_spine_number == previous["spine_number"]
+    ):
+        series.criterion_spine_number = None
+        series.criterion_film_id = None
+
+    release = by_tv_id.get(series.tmdb_id)
+    if release is None:
+        return False
+    if series.criterion_spine_number is None:
+        series.criterion_spine_number = release["spine_number"]
+    if release.get("criterion_film_id"):
+        series.criterion_film_id = release["criterion_film_id"]
+    if series.criterion_in_print is None:
+        series.criterion_in_print = True
+    if series.criterion_disc_owned is None:
+        series.criterion_disc_owned = False
+    return True
+
+
+def assign_stored_criterion_series(series, previous_tmdb_id=None):
+    """Record the Criterion release of a series from the stored releases.
+
+    The TMDB refresh of a series calls this, because a new series has no
+    TMDB id before it. This never queries Wikidata. Without a stored
+    copy, it does nothing."""
+
+    stored = cached_json(CRITERION_CACHE_KEY)
+    if stored is not MISS:
+        assign_criterion_series(
+            series, criterion_series_lookup(stored), previous_tmdb_id
+        )
+
+
 def reassign_stored_criterion_releases():
     """Assign the stored releases to each movie again. Never query Wikidata.
 
@@ -513,6 +571,9 @@ def reassign_stored_criterion_releases():
         assign_criterion_release(movie, by_tmdb_id, by_title_year)
         if not had_set_title and movie.criterion_set_title is not None:
             set_titles += 1
+    by_tv_id = criterion_series_lookup(criterion_collection)
+    for series in TVSeries.query.all():
+        assign_criterion_series(series, by_tv_id)
     db.session.commit()
     return set_titles
 
@@ -636,14 +697,21 @@ def refresh_criterion_collection_info(movie_id=None):
                     matched += 1
 
             created = 0
+            matched_series = 0
             if movie_id is None:
+                by_tv_id = criterion_series_lookup(criterion_collection)
+                matched_series = sum(
+                    assign_criterion_series(series, by_tv_id)
+                    for series in TVSeries.query.all()
+                )
                 created = create_criterion_catalog_records(
                     criterion_collection, by_tmdb_id, by_title_year
                 )
 
             db.session.commit()
             current_app.logger.info(
-                f"Matched {matched} of {len(movies)} movie(s) against "
+                f"Matched {matched} of {len(movies)} movie(s) and "
+                f"{matched_series} TV series against "
                 f"{len(criterion_collection)} Criterion Collection releases, "
                 f"created {created} catalog record(s)"
             )

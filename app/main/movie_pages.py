@@ -462,7 +462,7 @@ def movie(movie_id):
 
     tmdb_remove_form = TMDBRemoveForm()
     tmdb_lookup_form = TMDBLookupForm()
-    criterion_form = _criterion_form(movie)
+    criterion_form = criterion_form_of(movie)
     criterion_form.process()
 
     # Streaming availability for the services of this user. It is quiet
@@ -617,8 +617,8 @@ def _films_and_features(movie_id):
     return films, features
 
 
-def _criterion_form(movie):
-    """Return the Criterion form of a film, with its quality choices and default.
+def criterion_form_of(record):
+    """Return the Criterion form of a film or a series, with its quality choices.
 
     The first choice is "Unknown". It carries the empty value, and the
     save stores no format for it. Thus, a film with no recorded
@@ -637,9 +637,19 @@ def _criterion_form(movie):
         (str(id), title) for (_, id, title) in tiers
     ]
     criterion_form.quality.default = (
-        str(movie.criterion_quality_id) if movie.criterion_quality_id else ""
+        str(record.criterion_quality_id) if record.criterion_quality_id else ""
     )
     return criterion_form
+
+
+def store_criterion_disc(record, criterion_form):
+    """Store the disc fields of a Criterion form on a film or a series."""
+
+    record.criterion_in_print = criterion_form.in_print.data
+    record.criterion_disc_owned = criterion_form.owned.data
+    record.criterion_quality_id = (
+        int(criterion_form.quality.data) if criterion_form.quality.data else None
+    )
 
 
 def _wait_for_refresh(refresh_job):
@@ -1000,7 +1010,7 @@ def movie_criterion(movie_id):
     """Update the Criterion Collection details of a film by hand, for an admin."""
 
     movie = Movie.query.filter_by(id=movie_id).first_or_404()
-    criterion_form = _criterion_form(movie)
+    criterion_form = criterion_form_of(movie)
     if not (
         criterion_form.criterion_submit.data and criterion_form.validate_on_submit()
     ):
@@ -1008,12 +1018,7 @@ def movie_criterion(movie_id):
         return redirect(url_for("main.movie", movie_id=movie.id))
     movie.criterion_spine_number = criterion_form.spine_number.data
     record_set_title(movie, criterion_form.set_title.data)
-
-    movie.criterion_in_print = criterion_form.in_print.data
-    movie.criterion_disc_owned = criterion_form.owned.data
-    movie.criterion_quality_id = (
-        int(criterion_form.quality.data) if criterion_form.quality.data else None
-    )
+    store_criterion_disc(movie, criterion_form)
 
     db.session.commit()
     flash(f"Updated Criterion Collection details for '{movie.display_title}'")

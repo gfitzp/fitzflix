@@ -9,12 +9,13 @@ from app.models import (
     File,
     Movie,
     RefQuality,
+    TVSeries,
     movie_genres,
     sort_title,
 )
 from app.main import bp
 from app.media.file_ranking import criterion_settled, ranked_movie_files
-from app.main.helpers import _upgrade_threshold
+from app.main.helpers import _upgrade_threshold, series_upgradable
 from app.discovery.funnel import might_interest, user_film_sets_by_id
 from app.discovery.recommendations import (
     coarse_interest_score,
@@ -31,6 +32,7 @@ from app.availability.streaming import (
 from app.criterion.criterion_catalog import set_title_key
 from app.criterion.criterion_catalog import (
     criterion_release_lookups,
+    criterion_series_lookup,
     stored_criterion_releases,
 )
 
@@ -75,7 +77,57 @@ def _criterion_row_key(row):
     )
 
 
-def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb):
+def series_rows_for(releases):
+    """Return a row for each TV series of the library with a Criterion release.
+
+    The series has a spine number, or the TMDB id of a release. It is
+    settled when the disc is owned and no season is worth an upgrade. The
+    format of the release lowers the target, as it does for a film."""
+
+    by_tv_id = criterion_series_lookup(releases)
+    results = (
+        db.session.query(TVSeries, RefQuality.preference)
+        .outerjoin(RefQuality, RefQuality.id == TVSeries.criterion_quality_id)
+        .filter(
+            TVSeries.files.any(),
+            db.or_(
+                TVSeries.criterion_spine_number != None,
+                TVSeries.tmdb_id.in_(list(by_tv_id) or [0]),
+            ),
+        )
+        .all()
+    )
+    if not results:
+        return []
+    upgradable = series_upgradable(
+        [tv.id for tv, _ in results],
+        {tv.id: preference for tv, preference in results if preference},
+    )
+    rows = []
+    for tv, _ in results:
+        release = by_tv_id.get(tv.tmdb_id) or {}
+        rows.append(
+            {
+                "kind": "series",
+                "tv": tv,
+                "movie": None,
+                "tmdb_id": None,
+                "tmdb_tv_id": tv.tmdb_id,
+                "title": tv.display_title,
+                "year": tv.tmdb_first_air_date.year if tv.tmdb_first_air_date else None,
+                "spine": tv.criterion_spine_number or release.get("spine_number"),
+                "set_title": None,
+                "poster_path": tv.tmdb_poster_path,
+                "settled": bool(tv.criterion_disc_owned)
+                and not upgradable.get(tv.id, False),
+            }
+        )
+    return rows
+
+
+def catalog_rows_for(
+    releases, consumed_tmdb, consumed_title_year, excluded_tmdb, consumed_tv=()
+):
     """Return the rows of the catalog releases that the library does not consume.
 
     The standalone entries come before the set entries in the cache.
@@ -94,7 +146,10 @@ def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb
     A release that is a TV series shows as 1 series row. Wikidata can
     also model its episodes as the members of a set. A member with a TMDB
     film id shows as a film. The members without one go into the row of
-    the series. If each member is a film, the series row does not show."""
+    the series. If each member is a film, the series row does not show.
+
+    consumed_tv has the TMDB TV ids of the series in the library. Such a
+    series has its own row. That row stands for the members too."""
 
     set_spines = {
         release["spine_number"] for release in releases if release.get("set_title")
@@ -113,10 +168,22 @@ def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb
         for release in releases
         if release.get("tmdb_id") and release.get("tmdb_id") not in excluded_tmdb
     }
+    owned_series_spines = {
+        release["spine_number"]
+        for release in releases
+        if release.get("tmdb_tv_id") in consumed_tv
+    }
     rows = []
     keys = set()
     for release in releases:
         tmdb_id = release.get("tmdb_id")
+        if release.get("tmdb_tv_id") in consumed_tv:
+            continue
+        if (
+            release.get("set_title")
+            and release.get("spine_number") in owned_series_spines
+        ):
+            continue
         if (
             not tmdb_id
             and not release.get("set_title")
@@ -317,11 +384,13 @@ def criterion_collection():
 
     # The rest of the catalog (catalog_rows_for).
 
+    series_rows = series_rows_for(releases)
     catalog_rows = catalog_rows_for(
         releases,
         consumed_tmdb,
         consumed_title_year,
         {tmdb_id for (tmdb_id,) in db.session.query(CatalogExclusion.tmdb_id)},
+        {row["tmdb_tv_id"] for row in series_rows if row["tmdb_tv_id"]},
     )
 
     # The file-less local records (logged or watchlisted unowned films)
@@ -400,7 +469,7 @@ def criterion_collection():
             bar=bar,
         )
 
-    merged = sorted(library_rows + catalog_rows, key=criterion_sort_key)
+    merged = sorted(library_rows + series_rows + catalog_rows, key=criterion_sort_key)
 
     # The ON STREAMING filter. It keeps
     # the films that stream now on a flat-rate service: the Criterion
@@ -433,10 +502,11 @@ def criterion_collection():
     def status_match(row, status):
         """Return True if the row passes the chosen filter."""
 
+        owned = row["kind"] == "library" or row.get("tv") is not None
         if status == "library":
-            return row["kind"] == "library"
+            return owned
         if status == "settled":
-            return row["kind"] == "library" and row["settled"]
+            return owned and row["settled"]
         if status == "streaming":
             return row["streaming"]
         return True

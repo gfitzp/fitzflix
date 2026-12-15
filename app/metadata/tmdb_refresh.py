@@ -60,7 +60,10 @@ from app.media.naming import (
 )
 from app.media.title_keys import title_key
 from app.media import videos
-from app.criterion.criterion_catalog import stored_title_year_release
+from app.criterion.criterion_catalog import (
+    assign_stored_criterion_series,
+    stored_title_year_release,
+)
 from app.operations.queue_page import scheduled_entries
 from app.tasks import live_jobs
 from app.media.importing import filenames
@@ -1320,9 +1323,11 @@ def apply_tmdb_refresh(
                 # The commit is in the block. A value of the payload that
                 # the database refuses fails there.
 
+                previous_tmdb_id = record.tmdb_id
                 with payload_apply(library, id, tmdb_payload):
                     record.tmdb_tv_apply(tmdb_info)
                     db.session.commit()
+                assign_stored_criterion_series(record, previous_tmdb_id)
 
             db.session.commit()
 

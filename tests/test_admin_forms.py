@@ -340,6 +340,11 @@ def _new_routes(movie_id, series_id):
             f"/tv/{series_id}",
         ),
         (
+            f"/tv/{series_id}/criterion",
+            {"spine_number": "0", "quality": "", "criterion_submit": "Update"},
+            f"/tv/{series_id}",
+        ),
+        (
             f"/tv/{series_id}/restore",
             {"password": "wrong", "series_restore_submit": "Bulk restore"},
             f"/tv/{series_id}",

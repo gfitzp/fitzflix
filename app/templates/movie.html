@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_criterion_form.html" import criterion_details_form %}
 {% from "_cert_chip.html" import cert_chip %}
 {% from "_page_header.html" import breadcrumb %}
 {% from "_find_button.html" import find_button, cart_toggle with context %}
@@ -317,36 +318,7 @@ The star row is the rating control of
 		<hr class="d-block d-sm-none">
 	</div>
 	<div class="col-sm-4">
-		<form action="{{ url_for('main.movie_criterion', movie_id=movie.id) }}" method="post">
-			{{ criterion_form.hidden_tag() }}
-			<div class="mb-3">
-				{{ criterion_form.spine_number.label }}
-				{{ criterion_form.spine_number(class_="form-control form-control-sm col-md-4", value=(movie.criterion_spine_number if movie.criterion_spine_number)) }}
-				{% for error in criterion_form.spine_number.errors %}
-				<div class="text-danger small">{{ error }}</div>
-				{% endfor %}
-			</div>
-			<div class="mb-3">
-				{{ criterion_form.set_title.label }}
-				{{ criterion_form.set_title(class_="form-control form-control-sm", value=(movie.criterion_set_title if movie.criterion_set_title)) }}
-				{% for error in criterion_form.set_title.errors %}
-				<div class="text-danger small">{{ error }}</div>
-				{% endfor %}
-			</div>
-			<div class="form-check">
-				{{ criterion_form.in_print(class_="form-check-input", checked=(movie.criterion_in_print|default(false, true))) }}
-				{{ criterion_form.in_print.label }}
-			</div>
-			<div class="mb-3 form-inline">
-				{{ criterion_form.quality.label(class_="me-2") }}
-				{{ criterion_form.quality(class_="form-select form-select-sm") }}
-			</div>
-			<div class="form-check">
-				{{ criterion_form.owned(class_="form-check-input", checked=(movie.criterion_disc_owned|default(false, true))) }}
-				{{ criterion_form.owned.label }}
-			</div>
-			{{ criterion_form.criterion_submit(class_="btn btn-sm btn-warning") }}
-		</form>
+		{{ criterion_details_form(criterion_form, movie, url_for('main.movie_criterion', movie_id=movie.id), set_title=true) }}
 		<hr class="d-block d-sm-none">
 	</div>
 	{# Poster curation is a library tool. A record with no local files

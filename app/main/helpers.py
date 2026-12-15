@@ -919,7 +919,7 @@ def library_upgradable(movie, criterion=False):
     return copy_upgradable(file.fullscreen, quality.preference, threshold)
 
 
-def series_upgradable(series_ids):
+def series_upgradable(series_ids, criterion_prefs=None):
     """Return, for each TV series, if its library copy is worth an upgrade.
 
     This is the series-shaped answer behind the In-library badge.
@@ -933,6 +933,9 @@ def series_upgradable(series_ids):
     copy, and judge the season by its worst episode. A physical-media
     season (DVD, SD/720p Blu-ray) is often the only release that will
     exist. Thus, it never counts as upgradable.
+
+    criterion_prefs maps a series id to the quality preference of its
+    Criterion release. It lowers the target, as it does for a film.
     """
 
     series_ids = [series_id for series_id in (series_ids or []) if series_id]
@@ -953,7 +956,11 @@ def series_upgradable(series_ids):
     upgradable = {}
     for (series_id, _season), (preference, physical) in worst.items():
         season_upgradable = copy_upgradable(
-            False, preference, threshold, physical=physical
+            False,
+            preference,
+            threshold,
+            criterion_pref=(criterion_prefs or {}).get(series_id),
+            physical=physical,
         )
         upgradable[series_id] = upgradable.get(series_id, False) or season_upgradable
 

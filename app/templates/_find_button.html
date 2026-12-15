@@ -3,8 +3,9 @@
    inside reads the request context: instruction, the Radarr state, and
    the proxy URL. find_button decides the face once: a Criterion film
    in print opens criterion.com, a Criterion film out of print searches
-   eBay, and every other film searches Blu-ray.com. A series searches
-   Blu-ray.com with the television flag. compact is the short button of
+   eBay, and every other film searches Blu-ray.com. A Criterion series in
+   print opens criterion.com. Every other series searches Blu-ray.com
+   with the television flag. compact is the short button of
    a tile. block fills the column of a standalone page. The two Radarr
    flags, the row instruction, and the TV season come in as parameters.
    A loop variable or a macro parameter of the calling page is not
@@ -28,6 +29,8 @@
 	{% else %}
 	<a class="{{ cls }}{% if block %} w-100{% endif %}" role="button" target="_blank" href="https://www.blu-ray.com/movies/search.php?action=search&keyword={{ title|urlencode }}&yearfrom={{ year }}&yearto={{ year }}&sortby=releasetimestamp" rel="noreferrer">Find</a>
 	{% endif %}
+	{% elif tv.criterion_spine_number and tv.criterion_in_print %}
+	<a class="{{ cls }}{% if block %} w-100{% endif %}" role="button" target="_blank" href="{% if tv.criterion_film_id %}https://www.criterion.com/films/{{ tv.criterion_film_id }}{% else %}https://www.criterion.com/search?q={{ (tv.tmdb_name or tv.title)|urlencode }}{% endif %}" rel="noreferrer">Find</a>
 	{% else %}
 	<a class="{{ cls }}{% if block %} w-100{% endif %}" role="button" target="_blank" href="https://www.blu-ray.com/movies/search.php?action=search&keyword={{ tv.tmdb_name|urlencode if tv.tmdb_name else tv.title|urlencode }}&television=on" rel="noreferrer">Find</a>
 	{% endif %}

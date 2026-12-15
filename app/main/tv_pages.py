@@ -192,7 +192,7 @@ def tv(series_id):
     # The series management forms (restore, delete, TMDB, rename) are
     # admin tools, like the Movie Data section of the movie page.
     # The template hides them. They post to tv_restore, tv_delete,
-    # tv_tmdb, and tv_rename, which only admins can reach.
+    # tv_tmdb, tv_criterion, and tv_rename, which only admins can reach.
 
     # A restore costs real money. Thus, the page shows an estimate.
 
@@ -205,6 +205,8 @@ def tv(series_id):
     tmdb_remove_form = TMDBRemoveForm()
     tmdb_lookup_form = TMDBLookupForm()
     series_rename_form = SeriesRenameForm()
+    criterion_form = movie_pages.criterion_form_of(tv)
+    criterion_form.process()
 
     # The billed cast for the scroller, in aggregate billing order. The
     # list has a maximum. The aggregate cast of a long-running series
@@ -260,6 +262,7 @@ def tv(series_id):
         tmdb_remove_form=tmdb_remove_form,
         series_delete_form=series_delete_form,
         series_rename_form=series_rename_form,
+        criterion_form=criterion_form,
     )
 
 
@@ -627,6 +630,26 @@ def tv_tmdb(series_id):
         url_for("main.tv", series_id=tv_id),
     )
     return redirect(url_for("main.tv", series_id=tv_id))
+
+
+@bp.route("/tv/<int:series_id>/criterion", methods=["POST"])
+@login_required
+@admin_required
+def tv_criterion(series_id):
+    """Update the Criterion Collection details of a series by hand, for an admin."""
+
+    tv = TVSeries.query.filter_by(id=series_id).first_or_404()
+    criterion_form = movie_pages.criterion_form_of(tv)
+    if not (
+        criterion_form.criterion_submit.data and criterion_form.validate_on_submit()
+    ):
+        flash_form_errors(criterion_form)
+        return redirect(url_for("main.tv", series_id=tv.id))
+    tv.criterion_spine_number = criterion_form.spine_number.data
+    movie_pages.store_criterion_disc(tv, criterion_form)
+    db.session.commit()
+    flash(f"Updated Criterion Collection details for '{tv.display_title}'")
+    return redirect(url_for("main.tv", series_id=tv.id))
 
 
 @bp.route("/tv/<int:series_id>/rename", methods=["POST"])

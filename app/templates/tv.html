@@ -3,6 +3,7 @@
 {% from "_page_header.html" import breadcrumb %}
 {% from "_find_button.html" import find_button, cart_toggle with context %}
 {% from "_cert_chip.html" import cert_chip %}
+{% from "_criterion_form.html" import criterion_details_form %}
 {% from "_availability_badges.html" import library_badge %}
 {% from "_cast_scroller.html" import cast_scroller %}
 
@@ -29,6 +30,9 @@
 			{% endif %}
 			{% if tv.tmdb_overview %}
 			<p>{{ tv.tmdb_overview }}</p>
+			{% endif %}
+			{% if tv.criterion_spine_number %}
+			<p>Criterion Collection spine #{{ tv.criterion_spine_number }}</p>
 			{% endif %}
 			{# The library badge says that the series is on the shelf, in
 			   the colors of the TV card. There is no
@@ -138,6 +142,7 @@
 		<hr class="d-block d-sm-none">
 	</div>
 	<div class="col-sm-4">
+		{{ criterion_details_form(criterion_form, tv, url_for('main.tv_criterion', series_id=tv.id)) }}
 	</div>
 </div>
 {% endif %}

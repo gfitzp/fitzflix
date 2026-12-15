@@ -831,6 +831,18 @@ class TVSeries(db.Model, TMDBMixin):
 
     tvdb_id = db.Column(db.Integer)
 
+    # The Criterion release of the series. There is no set title, because
+    # the series is the set.
+
+    criterion_spine_number = db.Column(db.Integer)
+    criterion_film_id = db.Column(db.String(255))
+    criterion_in_print = db.Column(db.Boolean)
+    criterion_disc_owned = db.Column(db.Boolean)
+    criterion_quality_id = db.Column(
+        db.Integer,
+        db.ForeignKey("ref_quality.id", name="fk_tv_series_criterion_quality_id"),
+    )
+
     files = db.relationship(
         "File", backref="tv_series", lazy="dynamic", cascade="all,delete,delete-orphan"
     )

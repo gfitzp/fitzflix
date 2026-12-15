@@ -1,0 +1,37 @@
+{# The admin form of the Criterion details. The movie page and the
+   series page share it. record is the film or the series. A series has
+   no set title, because the series is the set. #}
+{% macro criterion_details_form(form, record, action, set_title=false) %}
+<form action="{{ action }}" method="post">
+	{{ form.hidden_tag() }}
+	<div class="mb-3">
+		{{ form.spine_number.label }}
+		{{ form.spine_number(class_="form-control form-control-sm col-md-4", value=(record.criterion_spine_number if record.criterion_spine_number)) }}
+		{% for error in form.spine_number.errors %}
+		<div class="text-danger small">{{ error }}</div>
+		{% endfor %}
+	</div>
+	{% if set_title %}
+	<div class="mb-3">
+		{{ form.set_title.label }}
+		{{ form.set_title(class_="form-control form-control-sm", value=(record.criterion_set_title if record.criterion_set_title)) }}
+		{% for error in form.set_title.errors %}
+		<div class="text-danger small">{{ error }}</div>
+		{% endfor %}
+	</div>
+	{% endif %}
+	<div class="form-check">
+		{{ form.in_print(class_="form-check-input", checked=(record.criterion_in_print|default(false, true))) }}
+		{{ form.in_print.label }}
+	</div>
+	<div class="mb-3 form-inline">
+		{{ form.quality.label(class_="me-2") }}
+		{{ form.quality(class_="form-select form-select-sm") }}
+	</div>
+	<div class="form-check">
+		{{ form.owned(class_="form-check-input", checked=(record.criterion_disc_owned|default(false, true))) }}
+		{{ form.owned.label }}
+	</div>
+	{{ form.criterion_submit(class_="btn btn-sm btn-warning") }}
+</form>
+{% endmacro %}
