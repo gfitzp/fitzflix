@@ -294,7 +294,7 @@ def _process_pending(subscribed):
         if best < MIN_ESTIMATE:
             continue
         movie, was_created = tmdb_refresh.find_or_create_tmdb_movie(
-            tmdb_id, payload["title"], int(payload["year"])
+            tmdb_id, payload["title"], int(payload["year"]), keep_detached=True
         )
         if movie is None:
             continue

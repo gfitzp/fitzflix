@@ -742,6 +742,39 @@ def test_full_refresh_creates_catalog_records(app, monkeypatch):
         assert Movie.query.count() == before
 
 
+def test_a_catalog_load_attaches_no_id_to_a_detached_film(app):
+    """An admin removed the TMDB id. The Criterion refresh does not put it back.
+
+    The film keeps its spine, because the title and the year match. A
+    user can still log the film through its TMDB id."""
+
+    from app.criterion.criterion_catalog import (
+        assign_criterion_release,
+        create_criterion_catalog_records,
+        criterion_release_lookups,
+    )
+    from app.metadata.tmdb_refresh import find_or_create_tmdb_movie
+
+    releases = [release(1177, "Detached Rock", 2020, tmdb_id=555771)]
+    lookups = criterion_release_lookups(releases)
+    with app.app_context():
+        movie = make_movie("Detached Rock", 2020, tmdb_ignored=True)
+        db.session.commit()
+        movie_id = movie.id
+        jobs = len(app.maintenance_queue.jobs)
+
+        assert create_criterion_catalog_records(releases, *lookups) == 0
+        movie = db.session.get(Movie, movie_id)
+        assert movie.tmdb_id is None and movie.tmdb_ignored is True
+        assert len(app.maintenance_queue.jobs) == jobs
+        assert assign_criterion_release(movie, *lookups) is True
+        assert movie.criterion_spine_number == 1177
+
+        logged, created = find_or_create_tmdb_movie(555771, "Detached Rock", 2020)
+        assert (logged.id, created) == (movie_id, False)
+        db.session.rollback()
+
+
 def test_catalog_exclusion_blocks_recreation_and_rendering(
     app, monkeypatch, admin_client
 ):

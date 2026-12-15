@@ -222,7 +222,9 @@ def move_movie_rows(old_movie_id, new_movie_id):
         carry_person_set_values(old_movie, new_movie)
 
 
-def find_or_create_tmdb_movie(tmdb_id, film_title, year, details=None):
+def find_or_create_tmdb_movie(
+    tmdb_id, film_title, year, details=None, keep_detached=False
+):
     """Return (movie, created), the record for a TMDB film.
 
     This function first uses an existing row with the tmdb id. Then it
@@ -242,6 +244,12 @@ def find_or_create_tmdb_movie(tmdb_id, film_title, year, details=None):
     page after the redirect is not bare while the queued refresh
     completes. tmdb_data_as_of stays unset until the full refresh
     stamps it.
+
+    An admin can detach a record from TMDB. Fitzflix then promises to
+    attach no id until the admin enters one. A catalog loader keeps that
+    promise with keep_detached. For a detached record with the title and
+    the year, this function then gives (None, False). An entry of the
+    diary or the watchlist of a user still goes to that record.
     """
 
     film_title = clip_movie_title(film_title)
@@ -257,6 +265,11 @@ def find_or_create_tmdb_movie(tmdb_id, film_title, year, details=None):
         return None, False
     if movie is None:
         movie = Movie.query.filter_by(title=film_title, year=year).first()
+        if movie is not None and movie.tmdb_ignored and keep_detached:
+            current_app.logger.info(
+                f"{movie} is detached from TMDB. It does not get TMDB {tmdb_id}"
+            )
+            return None, False
         if movie is not None and movie.tmdb_id is None:
             movie.tmdb_id = tmdb_id
         elif movie is not None:

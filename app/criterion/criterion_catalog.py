@@ -631,7 +631,9 @@ def create_criterion_catalog_records(criterion_collection, by_tmdb_id, by_title_
         if not title:
             continue
         existing.add(tmdb_id)
-        movie, created = find_or_create_tmdb_movie(tmdb_id, title, release["year"])
+        movie, created = find_or_create_tmdb_movie(
+            tmdb_id, title, release["year"], keep_detached=True
+        )
         if movie is None:
             continue
         assign_criterion_release(movie, by_tmdb_id, by_title_year)
