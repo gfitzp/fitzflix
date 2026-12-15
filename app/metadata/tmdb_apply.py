@@ -515,6 +515,21 @@ def _raise_unless_not_found(record, tmdb_id, error):
         raise TMDBUnavailable(f"TMDB answered {status} for id {tmdb_id}") from error
 
 
+# TMDB can delete a film, and a different site can still name its id. A
+# refresh that gets a 404 sets this key, and a refresh that gets data
+# removes it. The key has no expiry. Thus, the film page gives the same
+# answer until TMDB sends data.
+
+TMDB_MOVIE_MISSING_KEY = "fitzflix:tmdb:movie:{tmdb_id}:missing"
+
+
+def tmdb_movie_missing(tmdb_id):
+    """Return True if the last refresh of this TMDB id got a 404."""
+
+    key = TMDB_MOVIE_MISSING_KEY.format(tmdb_id=int(tmdb_id))
+    return bool(current_app.redis.exists(key))
+
+
 class TMDBMixin(object):
     """TMDB fetch and apply methods shared by the Movie and TVSeries models.
 
@@ -698,6 +713,7 @@ class TMDBMixin(object):
                 tmdb_id = first_result.get("id")
 
         if tmdb_id:
+            missing_key = TMDB_MOVIE_MISSING_KEY.format(tmdb_id=int(tmdb_id))
             try:
                 tmdb_info = tmdb_json(
                     f"/movie/{tmdb_id}",
@@ -706,6 +722,7 @@ class TMDBMixin(object):
                 )
             except requests.exceptions.HTTPError as e:
                 _raise_unless_not_found(self, tmdb_id, e)
+                current_app.redis.set(missing_key, 1)
                 notify_admin(
                     "TMDB ID not found",
                     "nonexistent_tmdb_id_movie",
@@ -713,6 +730,7 @@ class TMDBMixin(object):
                     tmdb_id=tmdb_id,
                 )
                 return None
+            current_app.redis.delete(missing_key)
             current_app.logger.debug(f"/movie/{tmdb_id}: {tmdb_info}")
 
         return tmdb_info or None

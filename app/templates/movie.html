@@ -309,8 +309,9 @@ The star row is the rating control of
 		{% endif %}
 		{# tmdb_data_as_of lags tmdb_id on a just-created record. The page
 		   renders immediately after a watchlist add or a log, while the
-		   enrichment refresh is still in the queue. #}
-		{% if movie.tmdb_id and movie.tmdb_data_as_of %}<em class="small">TMDB data as of <abbr title="{{ movie.tmdb_data_as_of.strftime('%Y-%m-%d %H:%M:%S') }} UTC">{{ moment(movie.tmdb_data_as_of).fromNow() }}</abbr></em>{% elif movie.tmdb_id %}<em class="small">TMDB data refreshing&hellip;</em>{% endif %}
+		   enrichment refresh is still in the queue. A refresh that got a
+		   404 from TMDB brings no data. Then the page says so. #}
+		{% if movie.tmdb_id and movie.tmdb_data_as_of %}<em class="small">TMDB data as of <abbr title="{{ movie.tmdb_data_as_of.strftime('%Y-%m-%d %H:%M:%S') }} UTC">{{ moment(movie.tmdb_data_as_of).fromNow() }}</abbr></em>{% elif tmdb_missing %}<em class="small">TMDB has no film with this ID.</em>{% elif movie.tmdb_id %}<em class="small">TMDB data refreshing&hellip;</em>{% endif %}
 		{% if movie.tmdb_ignored %}<em class="small text-muted">Detached from TMDB. Enter an ID above to match it again.</em>{% endif %}
 		{% include "_tmdb_refresh_note.html" %}
 		<hr class="d-block d-sm-none">

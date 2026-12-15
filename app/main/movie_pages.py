@@ -87,6 +87,7 @@ from app.metadata.tmdb_apply import (
     listed_tmdb_title,
     same_spelling,
     tmdb_json_or,
+    tmdb_movie_missing,
     tmdb_title_choices,
 )
 from app.metadata.tmdb_refresh import TMDB_NO_MATCH
@@ -549,6 +550,13 @@ def movie(movie_id):
         title=title,
         movie=movie,
         tmdb_refresh_state=tmdb_refresh_state,
+        # A record whose TMDB id does not exist never gets its data.
+        # Thus, the page must not say that the data is on its way.
+        tmdb_missing=bool(
+            movie.tmdb_id
+            and movie.tmdb_data_as_of is None
+            and tmdb_movie_missing(movie.tmdb_id)
+        ),
         poster_fold=poster_fold(current_user, movie.tmdb_id, movie.id),
         cast=cast,
         directors=directors,

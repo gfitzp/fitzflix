@@ -788,6 +788,41 @@ def test_movie_page_renders_before_enrichment_arrives(app, admin_client):
     assert "TMDB data refreshing" in response.get_data(as_text=True)
 
 
+def test_movie_page_says_that_tmdb_has_no_film_with_the_id(
+    app, admin_client, monkeypatch
+):
+    """Test the movie page of a record whose TMDB id does not exist.
+
+    A 404 brings no data. The page then must not say that the data is on
+    its way. A later answer with data ends the message."""
+
+    from app import db
+    from app.models import Movie
+    from tests.fakes import Response
+
+    answers = [Response({}, status=404), Response({"id": 9311}, status=200)]
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "key")
+    monkeypatch.setattr("app.metadata.tmdb_apply.notify_admin", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "app.metadata.tmdb_apply.tmdb_get", lambda url, **k: answers.pop(0)
+    )
+    with app.app_context():
+        movie = make_movie("Deleted At TMDB", 2020, tmdb_id=9311)
+        db.session.commit()
+        movie_id = movie.id
+        assert movie.tmdb_movie_fetch(9311) is None
+
+    body = admin_client.get(f"/movie/{movie_id}").get_data(as_text=True)
+    assert "TMDB has no film with this ID" in body
+    assert "TMDB data refreshing" not in body
+
+    with app.app_context():
+        assert db.session.get(Movie, movie_id).tmdb_movie_fetch(9311) == {"id": 9311}
+    body = admin_client.get(f"/movie/{movie_id}").get_data(as_text=True)
+    assert "TMDB has no film with this ID" not in body
+    assert "TMDB data refreshing" in body
+
+
 def test_watchlist_availability_filter(app, admin_client, admin_id):
     """Test the availability filter pills of the 2026-08 revision.
 
