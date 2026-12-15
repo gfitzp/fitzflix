@@ -1267,3 +1267,74 @@ def test_a_set_with_no_label_gets_no_q_id_title(app, monkeypatch):
         )
     (member,) = [r for r in releases if r["tmdb_id"] == 39462]
     assert member["set_title"] is None
+
+
+def _dead_id(app, tmdb_id):
+    """Record that TMDB answered with a 404 for a TMDB id."""
+
+    from app.metadata.tmdb_apply import TMDB_MOVIE_MISSING_KEY
+
+    app.redis.set(TMDB_MOVIE_MISSING_KEY.format(tmdb_id=tmdb_id), 1)
+
+
+def test_a_catalog_load_replaces_an_id_that_tmdb_deleted(app):
+    """A new id for the same title and year replaces a deleted id.
+
+    A live id stays, because it names a different film."""
+
+    from app.criterion.criterion_catalog import (
+        create_criterion_catalog_records,
+        criterion_release_lookups,
+    )
+
+    releases = [
+        release(1178, "Dead Rock", 2020, tmdb_id=555782),
+        release(1179, "Live Rock", 2020, tmdb_id=555784),
+    ]
+    with app.app_context():
+        _dead_id(app, 555781)
+        dead = make_movie("Dead Rock", 2020, tmdb_id=555781, tmdb_overview="Old")
+        live = make_movie("Live Rock", 2020, tmdb_id=555783)
+        db.session.commit()
+        dead_id, live_id = dead.id, live.id
+
+        create_criterion_catalog_records(releases, *criterion_release_lookups(releases))
+        dead = db.session.get(Movie, dead_id)
+        assert (dead.tmdb_id, dead.tmdb_ignored) == (555782, False)
+        assert dead.tmdb_overview is None
+        assert db.session.get(Movie, live_id).tmdb_id == 555783
+        jobs = [
+            job.args
+            for job in app.maintenance_queue.jobs
+            if job.func_name == "app.metadata.tmdb_refresh.refresh_tmdb_info"
+        ]
+        assert jobs == [("Movies", dead_id, 555782)]
+
+
+def test_a_tile_opens_the_record_whose_dead_id_an_admin_removed(app, admin_client):
+    """The spine, the title and the year find a record that has no id.
+
+    A record with a live id of its own does not stand for the release."""
+
+    with app.app_context():
+        removed = make_movie(
+            "Removed Rock", 2020, tmdb_ignored=True, criterion_spine_number=1180
+        )
+        other = make_movie(
+            "Other Rock", 2020, tmdb_id=555786, criterion_spine_number=1181
+        )
+        db.session.commit()
+        removed_id, other_id = removed.id, other.id
+
+    _seed_release_cache(
+        app,
+        [
+            release(1180, "Removed Rock", 2020, tmdb_id=555785),
+            release(1181, "Other Rock", 2020, tmdb_id=555787),
+        ],
+    )
+    page = admin_client.get("/library/criterion-collection").get_data(as_text=True)
+    assert f'href="/movie/{removed_id}"' in page
+    assert "/review/tmdb/555785" not in page
+    assert f'href="/movie/{other_id}"' not in page
+    assert "/review/tmdb/555787" in page

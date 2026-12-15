@@ -23,6 +23,7 @@ from app.discovery.recommendations import (
     recommended_movie_ids,
     stored_profile,
 )
+from app.metadata.tmdb_apply import tmdb_movie_missing
 from app.availability.streaming import (
     batch_title_availability,
     request_warm,
@@ -232,6 +233,39 @@ def catalog_rows_for(
     return rows
 
 
+def _add_records_by_name(catalog_rows, records):
+    """Give a catalog row its record by spine, title and year.
+
+    The TMDB id does not always find the record. Some releases have no
+    id, and an admin can remove an id that TMDB deleted. The Criterion
+    refresh gave such a record the spine of the release by its title and
+    year. Thus, the 3 values find it again. A record with a live id of
+    its own does not stand for a release with a different id. The records
+    that this finds go into records too."""
+
+    rows = {
+        (row["spine"], (row["title"] or "").upper(), row["year"]): row
+        for row in catalog_rows
+        if row["movie"] is None and row["kind"] != "series" and row["title"]
+    }
+    if not rows:
+        return
+    for record in Movie.query.filter(
+        Movie.criterion_spine_number.in_([spine for spine, _, _ in rows])
+    ):
+        row = rows.get(
+            (record.criterion_spine_number, record.title.upper(), record.year)
+        )
+        if row is None:
+            continue
+        if row["tmdb_id"] and record.tmdb_id and not tmdb_movie_missing(record.tmdb_id):
+            continue
+        row["movie"] = record
+        # The template shows a row of this kind with its record.
+        row["kind"] = "tmdb"
+        records[f"record-{record.id}"] = record
+
+
 def criterion_sort_key(row):
     """Return the spine order key of a Criterion page row.
 
@@ -413,6 +447,8 @@ def criterion_collection():
             row["title"] = record.tmdb_title
             if record.tmdb_release_date:
                 row["year"] = record.tmdb_release_date.year
+
+    _add_records_by_name(catalog_rows, records)
 
     # The personal funnel. It is per-user, like at each other place. A
     # seen film never shows the might-interest badge. An owned film

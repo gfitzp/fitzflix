@@ -552,11 +552,8 @@ def movie(movie_id):
         tmdb_refresh_state=tmdb_refresh_state,
         # A record whose TMDB id does not exist never gets its data.
         # Thus, the page must not say that the data is on its way.
-        tmdb_missing=bool(
-            movie.tmdb_id
-            and movie.tmdb_data_as_of is None
-            and tmdb_movie_missing(movie.tmdb_id)
-        ),
+        tmdb_missing=bool(movie.tmdb_id and tmdb_movie_missing(movie.tmdb_id)),
+        tmdb_id_editable=_tmdb_id_editable(movie, films, features),
         poster_fold=poster_fold(current_user, movie.tmdb_id, movie.id),
         cast=cast,
         directors=directors,
@@ -615,6 +612,22 @@ def _films_and_features(movie_id):
         .all()
     )
     return films, features
+
+
+def _tmdb_id_editable(movie, films, features):
+    """Return True if an admin can change or remove the TMDB id of a film.
+
+    A record with no local files mirrors its TMDB entry. Its diary rows
+    depend on that id. Thus, the id of such a record is fixed. It is not
+    fixed when TMDB deleted the entry, because there is nothing to
+    mirror. After an admin removed such an id, an admin can enter one."""
+
+    return bool(
+        films
+        or features
+        or movie.tmdb_ignored
+        or (movie.tmdb_id and tmdb_movie_missing(movie.tmdb_id))
+    )
 
 
 def criterion_form_of(record):
@@ -682,17 +695,17 @@ def movie_tmdb(movie_id):
 
     movie = Movie.query.filter_by(id=movie_id).first_or_404()
     title = movie.display_title
-    films, features = _films_and_features(movie.id)
+    editable = _tmdb_id_editable(movie, *_films_and_features(movie.id))
 
     # The form to detach a movie from TMDB completely, for a film that
-    # TMDB has no entry for. A record with no local files can
-    # never be such a film. Fitzflix created it FROM a TMDB id, and it
-    # mirrors that entry. Thus, a detach would leave a husk that nothing
-    # can enrich again.
+    # TMDB has no entry for. A record with no local files is such a film
+    # only if TMDB deleted its entry. Fitzflix created it FROM a TMDB id,
+    # and it mirrors that entry. Thus, a detach from a live entry would
+    # leave a husk that nothing can enrich again.
 
     tmdb_remove_form = TMDBRemoveForm()
     if tmdb_remove_form.remove_submit.data and tmdb_remove_form.validate_on_submit():
-        if not films and not features:
+        if not editable:
             flash(
                 f"'{title}' has no local files. Its record mirrors TMDB "
                 f"and cannot be detached",
@@ -720,9 +733,10 @@ def movie_tmdb(movie_id):
     # A record with no local files IS its TMDB entry. The id came directly
     # from TMDB at creation, and the diary rows depend on it. Thus, the
     # only operation is a refresh of the stored id. Never point it to a
-    # different id. Fitzflix ignores a smuggled id in the post.
+    # different id. Fitzflix ignores a smuggled id in the post. An id that
+    # TMDB deleted is the exception (_tmdb_id_editable).
 
-    if not films and not features:
+    if not editable:
         if not movie.tmdb_id:
             flash(
                 f"'{title}' is not matched to TMDB. There is nothing to refresh",

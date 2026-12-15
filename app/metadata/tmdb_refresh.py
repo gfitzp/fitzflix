@@ -51,7 +51,12 @@ from app.models import (
     clip_movie_title,
     title_lock_key,
 )
-from app.metadata.tmdb_apply import canonical_movie_name, tmdb_json_or, TMDBUnavailable
+from app.metadata.tmdb_apply import (
+    canonical_movie_name,
+    tmdb_json_or,
+    tmdb_movie_missing,
+    TMDBUnavailable,
+)
 from app.media.naming import (
     library_name,
     plain_movie_folder,
@@ -250,9 +255,15 @@ def find_or_create_tmdb_movie(
     promise with keep_detached. For a detached record with the title and
     the year, this function then gives (None, False). An entry of the
     diary or the watchlist of a user still goes to that record.
+
+    A record can hold an id that TMDB deleted (tmdb_movie_missing). Such
+    an id names no other film. Thus, the record with the title and the
+    year takes the new id. created is then True, because the record needs
+    the refresh that a new record needs.
     """
 
     film_title = clip_movie_title(film_title)
+    repaired = False
     movie = Movie.query.filter_by(tmdb_id=tmdb_id).first()
     if movie is None and year is None:
         # The year column is NOT NULL. An announced film with no release
@@ -272,6 +283,16 @@ def find_or_create_tmdb_movie(
             return None, False
         if movie is not None and movie.tmdb_id is None:
             movie.tmdb_id = tmdb_id
+        elif movie is not None and tmdb_movie_missing(movie.tmdb_id):
+            current_app.logger.info(
+                f"{movie} TMDB has no film with id {movie.tmdb_id}. The record "
+                f"gets TMDB {tmdb_id}"
+            )
+            # The clear also detaches the record. This is a new match.
+            movie.tmdb_movie_clear()
+            movie.tmdb_ignored = False
+            movie.tmdb_id = tmdb_id
+            repaired = True
         elif movie is not None:
             # A different film has this title and year. The title and the
             # year are unique. Thus, Fitzflix cannot hold this film. A
@@ -304,7 +325,7 @@ def find_or_create_tmdb_movie(
         movie.tmdb_runtime = movie.tmdb_runtime or details.get("runtime")
     if created:
         db.session.flush()
-    return movie, created
+    return movie, created or repaired
 
 
 def _movie_base_lock(title, year):

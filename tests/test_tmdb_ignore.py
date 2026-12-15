@@ -634,6 +634,52 @@ def test_fileless_record_refuses_detach(app, admin_client):
         assert stored.tmdb_ignored is not True
 
 
+def test_a_fileless_record_with_a_deleted_id_can_change(app, admin_client, monkeypatch):
+    """An admin can replace or remove an id that TMDB deleted.
+
+    The record has no local files. After the removal, the form stays.
+    Thus, an admin can enter a new id later."""
+
+    from app.main import movie_pages
+    from app.metadata.tmdb_apply import TMDB_MOVIE_MISSING_KEY
+
+    monkeypatch.setattr(movie_pages.time, "sleep", lambda seconds: None)
+    with app.app_context():
+        app.redis.set(TMDB_MOVIE_MISSING_KEY.format(tmdb_id=52521), 1)
+        movie = make_movie("Deleted Entry Film", 2001, tmdb_id=52521)
+        db.session.commit()
+        movie_id = movie.id
+
+    def post(**data):
+        page = admin_client.get(f"/movie/{movie_id}").get_data(as_text=True)
+        assert 'name="tmdb_id"' in page
+        return admin_client.post(
+            f"/movie/{movie_id}/tmdb",
+            data={"csrf_token": csrf_token_from(page), **data},
+            follow_redirects=True,
+        )
+
+    def job_args():
+        return [
+            job.args
+            for job in app.sql_queue.jobs
+            if job.func_name == "app.metadata.tmdb_refresh.refresh_tmdb_info"
+        ]
+
+    post(tmdb_id="52522", lookup_submit="Refresh TMDB Data")
+    assert job_args() == [("Movies", movie_id, 52522)]
+    app.sql_queue.empty()
+
+    response = post(remove_submit="Remove TMDB ID")
+    assert "Removed the TMDB ID" in response.get_data(as_text=True)
+    with app.app_context():
+        stored = db.session.get(Movie, movie_id)
+        assert (stored.tmdb_id, stored.tmdb_ignored) == (None, True)
+
+    post(tmdb_id="52523", lookup_submit="Refresh TMDB Data")
+    assert job_args() == [("Movies", movie_id, 52523)]
+
+
 def test_tv_management_forms_are_admin_only(app, admin_client, user_client):
     """Show the management forms of the TV page to admins only.
 

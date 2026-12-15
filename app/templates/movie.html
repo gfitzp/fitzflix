@@ -277,7 +277,7 @@ The star row is the rating control of
 <p><em>Added {{ moment(movie.date_created).format("LLL") }}{% if movie.date_updated %}, last updated {{ moment(movie.date_updated).format("LLL") }}{% endif %}</em></p>
 <div class="row">
 	<div class="col-sm-4">
-		{% if films or features %}
+		{% if tmdb_id_editable %}
 		<form action="{{ url_for('main.movie_tmdb', movie_id=movie.id) }}" method="post">
 			{{ tmdb_lookup_form.hidden_tag() }}
 			<div class="mb-3">
@@ -295,7 +295,8 @@ The star row is the rating control of
 		{% else %}
 		{# A record with no local files mirrors its TMDB entry. The id is
 		   the identity of the record, shown for reference only. A refresh
-		   fetches the same id again. There is no re-point and no detach. #}
+		   fetches the same id again. There is no re-point and no detach,
+		   unless TMDB deleted the entry (tmdb_id_editable). #}
 		<p class="mb-2">TMDB ID: {{ movie.tmdb_id if movie.tmdb_id else "not matched" }}</p>
 		{% if movie.tmdb_id %}
 		<form action="{{ url_for('main.movie_tmdb', movie_id=movie.id) }}" method="post">
@@ -305,14 +306,15 @@ The star row is the rating control of
 		{% endif %}
 		{% endif %}
 		{# The title page lists the titles that TMDB has for the film. #}
-		{% if movie.tmdb_id %}
+		{% if movie.tmdb_id and not tmdb_missing %}
 		<p class="small mt-2 mb-1"><a href="{{ url_for('main.movie_title', movie_id=movie.id) }}">Select the title</a>{% if movie.chosen_title %} <span class="text-muted">An admin selected the title of this film.</span>{% endif %}</p>
 		{% endif %}
 		{# tmdb_data_as_of lags tmdb_id on a just-created record. The page
 		   renders immediately after a watchlist add or a log, while the
 		   enrichment refresh is still in the queue. A refresh that got a
 		   404 from TMDB brings no data. Then the page says so. #}
-		{% if movie.tmdb_id and movie.tmdb_data_as_of %}<em class="small">TMDB data as of <abbr title="{{ movie.tmdb_data_as_of.strftime('%Y-%m-%d %H:%M:%S') }} UTC">{{ moment(movie.tmdb_data_as_of).fromNow() }}</abbr></em>{% elif tmdb_missing %}<em class="small">TMDB has no film with this ID.</em>{% elif movie.tmdb_id %}<em class="small">TMDB data refreshing&hellip;</em>{% endif %}
+		{% if movie.tmdb_id and movie.tmdb_data_as_of %}<em class="small">TMDB data as of <abbr title="{{ movie.tmdb_data_as_of.strftime('%Y-%m-%d %H:%M:%S') }} UTC">{{ moment(movie.tmdb_data_as_of).fromNow() }}</abbr></em>{% elif movie.tmdb_id and not tmdb_missing %}<em class="small">TMDB data refreshing&hellip;</em>{% endif %}
+		{% if tmdb_missing %}<em class="small">TMDB has no film with this ID.</em>{% endif %}
 		{% if movie.tmdb_ignored %}<em class="small text-muted">Detached from TMDB. Enter an ID above to match it again.</em>{% endif %}
 		{% include "_tmdb_refresh_note.html" %}
 		<hr class="d-block d-sm-none">
