@@ -71,6 +71,15 @@
 		{% elif row.year and row.tmdb_id %}
 		{{ tile_actions(url_for('main.review_tmdb', tmdb_id=row.tmdb_id), tmdb_id=row.tmdb_id) }}
 		{% endif %}
+		{% elif row.kind == "series" %}
+		{# A release that is a TV series. The ratings and the watchlist
+		   are for films only. Thus, the tile has no actions, and it
+		   opens the page of the release at criterion.com. #}
+		<a href="{% if row.criterion_film_id %}https://www.criterion.com/films/{{ row.criterion_film_id }}{% else %}https://www.themoviedb.org/tv/{{ row.tmdb_tv_id }}{% endif %}" rel="noreferrer" target="_blank" class="text-decoration-none text-body" data-card-url="{{ url_for('main.tv_card', tmdb_id=row.tmdb_tv_id) }}">
+			{{ poster_image(config['TMDB_IMAGE_URL'] ~ '/w342' ~ row.poster_path if row.poster_path else none, row.title ~ (' (' ~ row.year ~ ')' if row.year else '')) }}
+			<p class="small mb-0">{% if row.spine %}#{{ row.spine }} &ndash; {% endif %}{{ row.title }}{% if row.year %} ({{ row.year }}){% endif %}</p>
+		</a>
+		<p class="mb-0 mt-1 small text-muted">TV series</p>
 		{% else %}
 		{# Wikidata knows this release, but not its TMDB id. Thus,
 		   there is nothing to link or to look up. This is a plain

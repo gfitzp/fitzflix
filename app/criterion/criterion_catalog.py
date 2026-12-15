@@ -33,6 +33,7 @@ from werkzeug.local import LocalProxy
 from app.tasks import enqueue_task
 from app import db, get_app
 from app.cache import MISS, cached_json
+from app.metadata.tmdb_apply import tmdb_json_or
 from app.models import CatalogExclusion, Movie
 
 # Wikidata models Criterion spine numbers as property P12279, TMDB movie
@@ -43,13 +44,18 @@ from app.models import CatalogExclusion, Movie
 # ("mul"), with no English label. The label service does not read that
 # label on its own. Thus, each query names the two: English first, then
 # the default label.
+#
+# Some releases are TV series. TMDB has a different id for a series,
+# property P4983.
 
 CRITERION_SPARQL_QUERY = """
 SELECT ?spine ?tmdbId ?filmLabel
        (MIN(YEAR(?date)) AS ?year)
-       (SAMPLE(?criterionId) AS ?criterionId) WHERE {
+       (SAMPLE(?criterionId) AS ?criterionId)
+       (SAMPLE(?tvId) AS ?tmdbTvId) WHERE {
   ?film wdt:P12279 ?spine .
   OPTIONAL { ?film wdt:P4947 ?tmdbId . }
+  OPTIONAL { ?film wdt:P4983 ?tvId . }
   OPTIONAL { ?film wdt:P9584 ?criterionId . }
   OPTIONAL { ?film wdt:P577 ?date . }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
@@ -154,6 +160,12 @@ def _parse_criterion_binding(binding):
         title = ""
     year = binding.get("year", {}).get("value", "")
 
+    # Wikidata can give a film the id of a series too. The film id wins.
+    # Thus, a release is a series only if it has no film id.
+
+    tmdb_tv_id = binding.get("tmdbTvId", {}).get("value", "")
+    is_series = tmdb_tv_id.isdigit() and not tmdb_id.isdigit()
+
     # "title" is uppercase for matching. "label" keeps the casing of
     # Wikidata for display. The catalog page shows the releases that the
     # library has no record for.
@@ -161,12 +173,44 @@ def _parse_criterion_binding(binding):
     return {
         "spine_number": int(spine),
         "tmdb_id": int(tmdb_id) if tmdb_id.isdigit() else None,
+        "tmdb_tv_id": int(tmdb_tv_id) if is_series else None,
         "title": title.upper(),
         "label": title,
         "year": int(year) if year.isdigit() else None,
         "criterion_film_id": binding.get("criterionId", {}).get("value") or None,
         "set_title": None,
     }
+
+
+def add_series_details(releases, stored):
+    """Give each release that is a TV series its TMDB name, year and poster.
+
+    The details go in the "series" key of the release. The catalog page
+    reads them there. Thus, the page never queries TMDB, and an unowned
+    series needs no record. A failed query keeps the details of the
+    stored copy."""
+
+    if not current_app.config["TMDB_API_KEY"]:
+        return
+    known = {
+        release["tmdb_tv_id"]: release["series"]
+        for release in stored
+        if release.get("tmdb_tv_id") and release.get("series")
+    }
+    for release in releases:
+        tmdb_tv_id = release.get("tmdb_tv_id")
+        if not tmdb_tv_id:
+            continue
+        details = tmdb_json_or(f"/tv/{tmdb_tv_id}", None, None)
+        if not details:
+            release["series"] = known.get(tmdb_tv_id)
+            continue
+        first_year = (details.get("first_air_date") or "")[:4]
+        release["series"] = {
+            "name": details.get("name"),
+            "year": int(first_year) if first_year.isdigit() else None,
+            "poster_path": details.get("poster_path"),
+        }
 
 
 def get_criterion_collection_from_wikidata(force_refresh=False):
@@ -233,6 +277,7 @@ def get_criterion_collection_from_wikidata(force_refresh=False):
                 f"against {stored_count} stored. The stored copy stays"
             )
 
+    add_series_details(criterion_collection, stored)
     current_app.redis.set(CRITERION_CACHE_KEY, json.dumps(criterion_collection))
     current_app.redis.set(CRITERION_FETCHED_KEY, int(time.time()))
     current_app.logger.info(

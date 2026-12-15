@@ -89,10 +89,22 @@ def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb
     (Wikidata junk, see CatalogExclusion) do not render. A row without a
     TMDB id does not render when a release with a TMDB id has its title
     and year. Wikidata can hold a film as a standalone release
-    with a TMDB id and as a set member without one."""
+    with a TMDB id and as a set member without one.
+
+    A release that is a TV series shows as 1 series row. Wikidata can
+    also model its episodes as the members of a set. A member with a TMDB
+    film id shows as a film. The members without one go into the row of
+    the series. If each member is a film, the series row does not show."""
 
     set_spines = {
         release["spine_number"] for release in releases if release.get("set_title")
+    }
+    series_spines = {
+        release["spine_number"] for release in releases if release.get("tmdb_tv_id")
+    } & {
+        release["spine_number"]
+        for release in releases
+        if release.get("set_title") and not release.get("tmdb_id")
     }
     # The first pass takes the title and year of each release with a
     # TMDB id. Thus, the order of the cache does not matter.
@@ -108,7 +120,13 @@ def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb
         if (
             not tmdb_id
             and not release.get("set_title")
-            and release.get("spine_number") in set_spines
+            and release.get("spine_number") in set_spines - series_spines
+        ):
+            continue
+        if (
+            not tmdb_id
+            and release.get("set_title")
+            and release.get("spine_number") in series_spines
         ):
             continue
         title_year = (release.get("title"), release.get("year"))
@@ -122,17 +140,28 @@ def catalog_rows_for(releases, consumed_tmdb, consumed_title_year, excluded_tmdb
         if key in keys:
             continue
         keys.add(key)
-        rows.append(
-            {
-                "kind": "tmdb" if tmdb_id else "plain",
-                "movie": None,
-                "tmdb_id": tmdb_id,
-                "title": release.get("label"),
-                "year": release.get("year"),
-                "spine": release.get("spine_number"),
-                "set_title": release.get("set_title"),
-            }
-        )
+        row = {
+            "kind": "tmdb" if tmdb_id else "plain",
+            "movie": None,
+            "tmdb_id": tmdb_id,
+            "title": release.get("label"),
+            "year": release.get("year"),
+            "spine": release.get("spine_number"),
+            "set_title": release.get("set_title"),
+        }
+        if release.get("tmdb_tv_id"):
+            # The TV id has its own key. Each reader of tmdb_id takes it
+            # for the id of a film.
+            details = release.get("series") or {}
+            row.update(
+                kind="series",
+                tmdb_tv_id=release["tmdb_tv_id"],
+                title=details.get("name") or release.get("label"),
+                year=details.get("year") or release.get("year"),
+                poster_path=details.get("poster_path"),
+                criterion_film_id=release.get("criterion_film_id"),
+            )
+        rows.append(row)
     return rows
 
 
@@ -164,8 +193,10 @@ def criterion_collection():
     films of the library. The owned films keep their settled/amber
     verdicts. The releases that the library does not have render like
     TMDB search rows. Their row opens the log page. Thus, the user can
-    add them to the watchlist. The small number of releases without a
-    TMDB id in Wikidata list as plain spine rows. The ON STREAMING filter
+    add them to the watchlist. A release that is a TV series opens its
+    page at criterion.com, because the log page is for films. The small
+    number of releases without a TMDB id in Wikidata list as plain spine
+    rows. The ON STREAMING filter
     keeps the films on the Criterion Channel or on a subscribed service.
     """
 
