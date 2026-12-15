@@ -54,6 +54,8 @@ AWARDS_MAX_CONSECUTIVE_FAILURES = 5
 
 # One query shape serves the two id systems. {id_prop} is the Wikidata
 # property that the external ids match (P345 = IMDb, P4947 = TMDB).
+# The label is the English one, or the default label for all languages
+# ("mul") if the award has no English label.
 
 AWARDS_QUERY = """
 SELECT ?ext ?award ?awardLabel ?kind (YEAR(?when) AS ?year) WHERE {{
@@ -63,7 +65,7 @@ SELECT ?ext ?award ?awardLabel ?kind (YEAR(?when) AS ?year) WHERE {{
   UNION
   {{ ?film p:P1411 ?statement . ?statement ps:P1411 ?award . BIND("nomination" AS ?kind) }}
   OPTIONAL {{ ?statement pq:P585 ?when . }}
-  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
 }}
 """
 
@@ -82,7 +84,7 @@ SELECT ?ext ?award ?awardLabel ?kind (YEAR(?when) AS ?year) WHERE {{
   UNION
   {{ ?statement ps:P1411 ?award . BIND("nomination" AS ?kind) }}
   OPTIONAL {{ ?statement pq:P585 ?when . }}
-  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
 }}
 """
 

@@ -1135,6 +1135,24 @@ def test_an_item_id_label_is_not_a_title(app, monkeypatch):
         )
 
 
+def test_each_wikidata_query_accepts_the_default_label():
+    """Wikidata can hold a name only as the default label ("mul").
+
+    The label service gives the item id for such an item, unless the query
+    names that label. The English label stays the first choice."""
+
+    from app.criterion import criterion_catalog
+    from app.metadata import awards
+
+    for query in (
+        criterion_catalog.CRITERION_SPARQL_QUERY,
+        criterion_catalog.CRITERION_SETS_SPARQL_QUERY,
+        awards.AWARDS_QUERY,
+        awards.CRAFT_AWARDS_QUERY,
+    ):
+        assert query.count('wikibase:language "en,mul"') == 1
+
+
 def test_the_full_refresh_fetches_before_it_reads_the_movies(app, monkeypatch):
     """The movie read opens the snapshot after the slow fetch (#473)."""
 

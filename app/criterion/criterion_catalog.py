@@ -38,6 +38,11 @@ from app.models import CatalogExclusion, Movie
 # Wikidata models Criterion spine numbers as property P12279, TMDB movie
 # ids as P4947, and publication dates as P577. The query takes the
 # earliest publication year, because a film has one date per release.
+#
+# Wikidata can keep a name only as the default label for all languages
+# ("mul"), with no English label. The label service does not read that
+# label on its own. Thus, each query names the two: English first, then
+# the default label.
 
 CRITERION_SPARQL_QUERY = """
 SELECT ?spine ?tmdbId ?filmLabel
@@ -47,7 +52,7 @@ SELECT ?spine ?tmdbId ?filmLabel
   OPTIONAL { ?film wdt:P4947 ?tmdbId . }
   OPTIONAL { ?film wdt:P9584 ?criterionId . }
   OPTIONAL { ?film wdt:P577 ?date . }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
 }
 GROUP BY ?spine ?film ?filmLabel ?tmdbId
 """
@@ -66,7 +71,7 @@ SELECT ?spine ?setLabel ?tmdbId ?filmLabel
   OPTIONAL { ?film wdt:P4947 ?tmdbId . }
   OPTIONAL { ?film wdt:P9584 ?criterionId . }
   OPTIONAL { ?film wdt:P577 ?date . }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
 }
 GROUP BY ?spine ?set ?setLabel ?film ?filmLabel ?tmdbId
 """
