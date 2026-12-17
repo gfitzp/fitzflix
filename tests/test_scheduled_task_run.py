@@ -372,3 +372,62 @@ def test_a_partial_scheduler_hash_does_not_break_the_system_page(app, admin_clie
             cron_scheduler_registry.get_registry_key(), scheduler.name
         )
     assert admin_client.get("/system/metrics").status_code == 200
+
+
+def _last_ran(app):
+    """Return the last run of the import sweep that the System page shows."""
+
+    from app.main.admin import _scheduled_tasks
+
+    rows = [task for task in _scheduled_tasks() if task["func"] == IMPORT_SWEEP]
+    assert len(rows) == 1
+    return rows[0]["last_run"]
+
+
+def test_run_now_updates_the_last_run(app, admin_client):
+    """The Last ran column shows a run that a person started.
+
+    The scheduler records only the runs that it starts itself."""
+
+    from datetime import datetime, timedelta, timezone
+
+    with app.app_context():
+        register_cron_job(app, IMPORT_SWEEP)
+        assert _last_ran(app) is None
+    run_now(admin_client, IMPORT_SWEEP)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with app.app_context():
+        assert now - _last_ran(app) < timedelta(minutes=1)
+
+
+def test_the_later_run_shows(app):
+    """A run of the scheduler after a run by hand shows, and the reverse."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from app.tasks import TASK_RUNS_KEY
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with app.app_context():
+        scheduler = register_cron_job(app, IMPORT_SWEEP)
+        scheduler.get_jobs()[0].latest_enqueue_time = now - timedelta(hours=1)
+        scheduler.save_jobs_data()
+        for hours, shown in ((15, 1), (0, 0)):
+            by_hand = now - timedelta(hours=hours)
+            app.redis.hset(TASK_RUNS_KEY, IMPORT_SWEEP, by_hand.isoformat())
+            expected = now - timedelta(hours=shown)
+            assert _last_ran(app) == expected.replace(tzinfo=None)
+
+
+def test_a_job_for_1_film_or_for_later_is_not_a_run(app):
+    """Only a full run that goes on the queue now counts."""
+
+    from app.tasks import enqueue_task, recorded_task_runs
+
+    refresh = "app.criterion.criterion_catalog.refresh_criterion_collection_info"
+    with app.app_context():
+        enqueue_task(refresh, movie_id=1)
+        enqueue_task(refresh, delay=60)
+        assert refresh not in recorded_task_runs()
+        enqueue_task(refresh)
+        assert refresh in recorded_task_runs()

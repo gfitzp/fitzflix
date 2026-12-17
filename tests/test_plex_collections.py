@@ -744,3 +744,113 @@ def test_a_failed_section_keeps_the_stale_title_for_the_next_run(app, monkeypatc
     assert plex_collections.sync_criterion_collection() is True
     assert fake.collections["6"]["Old Set Name"][1] == set()
     assert "Old Set Name" not in _synced_members(app, plex_collections)
+
+
+def _booked_after_scan(app):
+    """Return {job id: scheduled time in UTC} of each booked sync after a scan."""
+
+    from datetime import timezone
+
+    from rq.registry import ScheduledJobRegistry
+
+    registry = ScheduledJobRegistry(queue=app.maintenance_queue)
+    booked = {}
+    for job_id in registry.get_job_ids():
+        job = app.maintenance_queue.fetch_job(job_id)
+        if job and job.func_name.endswith(".sync_criterion_after_scan"):
+            when = registry.get_scheduled_time(job_id)
+            booked[job_id] = when.replace(tzinfo=timezone.utc)
+    return booked
+
+
+def test_a_film_that_plex_did_not_scan_gets_a_second_sync(app, monkeypatch, caplog):
+    """The sync of a new file can run before the library scan of Plex.
+
+    It names the film and books 1 sync for the time after the scan. That
+    sync adds the film. The booking does not block the Run now button."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from app.tasks import live_task_job
+
+    paths = _library(app)
+    old_copy = paths["selected"].replace("Bluray-1080p", "WEBDL-1080p")
+    plex_collections, fake = _setup(
+        app, monkeypatch, {"5": ("movie", "Movies", {"11": old_copy})}
+    )
+    caplog.set_level("INFO")
+    assert plex_collections.sync_criterion_collection() is True
+    assert "5" not in fake.collections
+    name = paths["selected"].rsplit("/", 1)[1]
+    assert f"Plex has no item for 1 Criterion film(s): '{name}'" in caplog.text
+
+    with app.app_context():
+        booked = _booked_after_scan(app)
+        assert len(booked) == 1
+        due = next(iter(booked.values()))
+        assert due > datetime.now(timezone.utc) + timedelta(minutes=18)
+        assert live_task_job(plex_collections.SYNC_TASK) is None
+
+    # A second sync before the scan keeps 1 booking.
+
+    assert plex_collections.sync_criterion_collection() is True
+    with app.app_context():
+        assert len(_booked_after_scan(app)) == 1
+
+    # The scan gives Plex the new file.
+
+    fake.sections["5"][2]["11"] = paths["selected"]
+    assert plex_collections.sync_criterion_after_scan() is True
+    assert fake.collections["5"][NAME][1] == {"11"}
+
+
+def test_the_sync_after_a_scan_books_no_further_sync(app, monkeypatch, caplog):
+    """A film that Plex never finds does not keep the task in a loop."""
+
+    paths = _library(app)
+    plex_collections, _ = _setup(
+        app, monkeypatch, {"5": ("movie", "Movies", {"12": paths["web"]})}
+    )
+    caplog.set_level("INFO")
+    assert plex_collections.sync_criterion_after_scan() is True
+    assert "The nightly sync tries again" in caplog.text
+    with app.app_context():
+        assert _booked_after_scan(app) == {}
+
+
+def test_a_film_that_1_library_has_is_not_absent(app, monkeypatch, caplog):
+    """A second movie library without the film books no sync."""
+
+    paths = _library(app)
+    plex_collections, _ = _setup(
+        app,
+        monkeypatch,
+        {
+            "5": ("movie", "Movies", {"11": paths["selected"]}),
+            "7": ("movie", "Movies (4K)", {"22": paths["web"]}),
+        },
+    )
+    caplog.set_level("INFO")
+    assert plex_collections.sync_criterion_collection() is True
+    assert "Plex has no item" not in caplog.text
+    with app.app_context():
+        assert _booked_after_scan(app) == {}
+
+
+def test_a_library_that_does_not_answer_names_no_absent_film(app, monkeypatch, caplog):
+    """The sync cannot know what an unread library holds."""
+
+    paths = _library(app)
+    plex_collections, fake = _setup(
+        app, monkeypatch, {"5": ("movie", "Movies", {"11": paths["selected"]})}
+    )
+
+    def broken(key):
+        raise OSError("Plex is away")
+
+    monkeypatch.setattr(plex_collections, "_items_by_path", broken)
+    caplog.set_level("INFO")
+    assert plex_collections.sync_criterion_collection() is True
+    assert "Plex has no item" not in caplog.text
+    with app.app_context():
+        assert _booked_after_scan(app) == {}

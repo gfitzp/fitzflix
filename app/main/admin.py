@@ -34,6 +34,7 @@ from app.tasks import (
     finish_task_run,
     free_job_id,
     live_task_job,
+    recorded_task_runs,
     requeue_job_id,
     start_bulk_run,
     start_task_run,
@@ -298,6 +299,7 @@ def _scheduled_tasks():
         # A stall can leave a hash with only the cron_jobs field.
         # The scheduler registers again on its next tick.
         schedulers = []
+    recorded_runs = recorded_task_runs()
     for scheduler in schedulers:
         for cron_job in scheduler.get_jobs():
             meta = cron_job.job_options.get("meta") or {}
@@ -309,6 +311,11 @@ def _scheduled_tasks():
             # shows without a restart of the scheduler.
             func = meta.get("func") or cron_job.func_name
             spec = TASKS.get(func)
+            # The scheduler knows only the runs that it started itself. A
+            # button, a page or a CLI command records its run in Redis.
+            # Both times are times of the start, not of the end.
+            runs = [cron_job.latest_enqueue_time, recorded_runs.get(func)]
+            last_run = max((_naive_utc(run) for run in runs if run), default=None)
             scheduled_tasks.append(
                 {
                     "name": meta.get("description") or cron_job.func_name,
@@ -317,9 +324,7 @@ def _scheduled_tasks():
                     "command": spec.command if spec else None,
                     "schedule": _cron_description(cron_string),
                     "cron_string": cron_string,
-                    # rq.cron records the enqueue times. Thus, "last ran"
-                    # now means "last started", not "last finished"
-                    "last_run": _naive_utc(cron_job.latest_enqueue_time),
+                    "last_run": last_run,
                     "next_run": _naive_utc(next_run),
                     "next_run_text": _next_run_text(_naive_utc(next_run)),
                 }

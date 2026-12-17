@@ -36,24 +36,31 @@ uses the file path, because the guid lookup of this Plex server returns
 nothing. A film matches through any of its files. If many films have no
 Plex item, the match is broken. Then the task adds only. It does not
 empty the collection.
+
+Plex has no item for a new file until its next library scan. Thus, a sync
+that finds a selected film with no Plex item names the film in the log. It
+also books 1 more sync for the time after that scan. The import of a film
+with Criterion details books that sync too.
 """
 
 import os
 import traceback
 import unicodedata
 from collections import defaultdict
+from datetime import timedelta
 
 import requests
 
 from flask import current_app
 from werkzeug.local import LocalProxy
 
-from app.tasks import enqueue_task
-from app import db, get_app
+from app.tasks import enqueue_task, record_task_run
+from app import db, get_app, safe_job_id
 from app.models import File, Movie, RefQuality
 from app.criterion.criterion_catalog import set_title_key, set_title_spellings
 from app.media.file_ranking import ranked_movie_files
 from app.plex.plex_api import plex_get, plex_write
+from app.plex.plex_library import ANALYZE_RETRY_MINUTES
 from app.playback import plex_player
 
 app = LocalProxy(get_app)
@@ -72,6 +79,16 @@ ADD_BATCH = 100
 # A box set with fewer films than this in the library gets no collection.
 
 BOX_SET_MIN_FILMS = 2
+
+# The wait for the library scan of Plex that sees a new file. The scan
+# starts each 15 minutes and needs some minutes.
+
+AFTER_SCAN_DELAY = timedelta(minutes=ANALYZE_RETRY_MINUTES)
+
+# The log names this many films with no Plex item. A broken match can
+# have hundreds of them.
+
+MAX_NAMED_FILMS = 10
 
 # The collectionSort value of Plex for release date.
 
@@ -332,101 +349,170 @@ def _sync_collection(section, collections, by_path, groups, name, machine, sort=
     )
 
 
+SYNC_TASK = "app.plex.plex_collections.sync_criterion_collection"
+AFTER_SCAN_TASK = "app.plex.plex_collections.sync_criterion_after_scan"
+
+
 def sync_criterion_collection():
     """Mirror the Criterion collections into each Plex movie library (a queue task).
 
     These are the main collection and 1 collection for each box
-    set."""
+    set. A selected film with no Plex item can be a new file that Plex
+    did not scan yet. Then 1 more sync follows the next scan."""
 
     with app.app_context():
-        if not (
-            current_app.config.get("PLEX_URL") and current_app.config.get("PLEX_TOKEN")
-        ):
-            return True
-
-        try:
-
-            # The main collection: 1 group for each file. Each edition is
-            # its own Plex item.
-
-            plans = [
-                (
-                    current_app.config["PLEX_CRITERION_COLLECTION"],
-                    [{path} for path in sorted(criterion_paths())],
-                    SORT_RELEASE,
+        absent = _sync_every_collection()
+        if absent:
+            booked = enqueue_criterion_sync_after_scan("absent")
+            current_app.logger.info(
+                _absent_text(absent)
+                + (
+                    f"The sync runs again in {ANALYZE_RETRY_MINUTES} minutes, "
+                    f"after the next scan of Plex"
+                    if booked
+                    else "The nightly sync tries again"
                 )
-            ]
-            qualifying = box_set_groups()
-            for set_title, groups in sorted(qualifying.items()):
-                plans.append((set_title, groups, SORT_RELEASE))
-            redis = current_app.redis
-            if qualifying:
-                redis.sadd(SYNCED_SETS_KEY, *qualifying)
-            # A set that the sync filled, and that has no plan now, is
-            # retired. It shrank under BOX_SET_MIN_FILMS, or no
-            # record names its title any more, after a corrected spelling.
-            # It gets an empty plan for 1 run. An empty plan
-            # empties a collection that exists. It makes no new one.
-            retired = sorted(
-                {
-                    name.decode() if isinstance(name, bytes) else name
-                    for name in redis.smembers(SYNCED_SETS_KEY)
-                }
-                - set(qualifying)
             )
-            machine = plex_player._server_machine_id()
-            sections = plex_get("/library/sections").get("MediaContainer", {})
+        return True
+
+
+def sync_criterion_after_scan():
+    """Do the Criterion sync again after a library scan of Plex (a queue task).
+
+    This task has a name of its own. Thus, a booked sync does not block
+    the Run now button of the System page. It books no further sync. A
+    film that Plex never finds must not keep the task in a loop."""
+
+    with app.app_context():
+        record_task_run(SYNC_TASK)
+        absent = _sync_every_collection()
+        if absent:
+            current_app.logger.info(
+                _absent_text(absent) + "The nightly sync tries again"
+            )
+        return True
+
+
+def _absent_text(absent):
+    """Return the log text that names the selected films with no Plex item."""
+
+    names = ", ".join(f"'{name}'" for name in absent[:MAX_NAMED_FILMS])
+    more = len(absent) - MAX_NAMED_FILMS
+    if more > 0:
+        names += f" and {more} more"
+    return f"Plex has no item for {len(absent)} Criterion film(s): {names}. "
+
+
+def _absent_films(plans, matched):
+    """Return a file name for each planned film with no path in matched.
+
+    matched holds the file paths of every movie library. A film that 1
+    library has is not absent."""
+
+    return sorted(
+        {
+            os.path.basename(min(group))
+            for _, groups, _ in plans
+            for group in groups
+            if not group & matched
+        }
+    )
+
+
+def _sync_every_collection():
+    """Sync the collections. Return the file names of the films that Plex does not have.
+
+    The list is empty when Plex did not answer for each library. Then the
+    sync cannot know which films are absent."""
+
+    if not (
+        current_app.config.get("PLEX_URL") and current_app.config.get("PLEX_TOKEN")
+    ):
+        return []
+
+    try:
+
+        # The main collection: 1 group for each file. Each edition is
+        # its own Plex item.
+
+        plans = [
+            (
+                current_app.config["PLEX_CRITERION_COLLECTION"],
+                [{path} for path in sorted(criterion_paths())],
+                SORT_RELEASE,
+            )
+        ]
+        qualifying = box_set_groups()
+        for set_title, groups in sorted(qualifying.items()):
+            plans.append((set_title, groups, SORT_RELEASE))
+        redis = current_app.redis
+        if qualifying:
+            redis.sadd(SYNCED_SETS_KEY, *qualifying)
+        # A set that the sync filled, and that has no plan now, is
+        # retired. It shrank under BOX_SET_MIN_FILMS, or no
+        # record names its title any more, after a corrected spelling.
+        # It gets an empty plan for 1 run. An empty plan
+        # empties a collection that exists. It makes no new one.
+        retired = sorted(
+            {
+                name.decode() if isinstance(name, bytes) else name
+                for name in redis.smembers(SYNCED_SETS_KEY)
+            }
+            - set(qualifying)
+        )
+        machine = plex_player._server_machine_id()
+        sections = plex_get("/library/sections").get("MediaContainer", {})
+    except Exception:
+        current_app.logger.warning(traceback.format_exc())
+        return []
+
+    sections = [
+        section
+        for section in sections.get("Directory", []) or []
+        if section.get("type") == "movie"
+    ]
+    failed = set() if sections else set(retired)
+    matched = set()
+    all_read = bool(sections)
+    for section in sections:
+        try:
+            by_path = _items_by_path(section["key"])
+            collections = {
+                entry.get("title"): entry
+                for entry in plex_get(f"/library/sections/{section['key']}/collections")
+                .get("MediaContainer", {})
+                .get("Metadata", [])
+                or []
+            }
         except Exception:
             current_app.logger.warning(traceback.format_exc())
-            return True
+            failed.update(retired)
+            all_read = False
+            continue
+        matched.update(by_path)
+        # The empty plans go first. If Plex takes 2 titles that differ
+        # only by letter case as 1 collection, the plan of the new
+        # spelling then fills it again.
 
-        sections = [
-            section
-            for section in sections.get("Directory", []) or []
-            if section.get("type") == "movie"
-        ]
-        failed = set() if sections else set(retired)
-        for section in sections:
+        empties = [(name, [], SORT_RELEASE) for name in retired if name in collections]
+        for name, groups, sort in empties + plans:
             try:
-                by_path = _items_by_path(section["key"])
-                collections = {
-                    entry.get("title"): entry
-                    for entry in plex_get(
-                        f"/library/sections/{section['key']}/collections"
-                    )
-                    .get("MediaContainer", {})
-                    .get("Metadata", [])
-                    or []
-                }
+                _sync_collection(
+                    section, collections, by_path, groups, name, machine, sort
+                )
             except Exception:
                 current_app.logger.warning(traceback.format_exc())
-                failed.update(retired)
-                continue
-            # The empty plans go first. If Plex takes 2 titles that differ
-            # only by letter case as 1 collection, the plan of the new
-            # spelling then fills it again.
+                failed.add(name)
 
-            empties = [
-                (name, [], SORT_RELEASE) for name in retired if name in collections
-            ]
-            for name, groups, sort in empties + plans:
-                try:
-                    _sync_collection(
-                        section, collections, by_path, groups, name, machine, sort
-                    )
-                except Exception:
-                    current_app.logger.warning(traceback.format_exc())
-                    failed.add(name)
+    # An emptied set is no longer ours. A later collection of that
+    # name is left alone. A failed section keeps the name for the
+    # next run. A section with no collection of that name has
+    # nothing to empty.
 
-        # An emptied set is no longer ours. A later collection of that
-        # name is left alone. A failed section keeps the name for the
-        # next run. A section with no collection of that name has
-        # nothing to empty.
-
-        emptied = [name for name in retired if name not in failed]
-        if emptied:
-            current_app.redis.srem(SYNCED_SETS_KEY, *emptied)
-        return True
+    emptied = [name for name in retired if name not in failed]
+    if emptied:
+        current_app.redis.srem(SYNCED_SETS_KEY, *emptied)
+    return _absent_films(plans, matched) if all_read else []
 
 
 def enqueue_criterion_sync():
@@ -436,7 +522,29 @@ def enqueue_criterion_sync():
         current_app.config.get("PLEX_URL") and current_app.config.get("PLEX_TOKEN")
     ):
         return
-    enqueue_task(
-        "app.plex.plex_collections.sync_criterion_collection",
-        description="Syncing the Criterion collections into Plex",
-    )
+    enqueue_task(SYNC_TASK)
+
+
+def enqueue_criterion_sync_after_scan(reason):
+    """Book a sync for the time after the next library scan of Plex.
+
+    Return True if the sync is booked. The reason is a part of the job
+    id. A second booking with the same reason replaces the first one. Each
+    import gives a reason of its own. Thus, a later import does not move
+    the sync of an earlier one. This function never raises, because the
+    import before it has already succeeded."""
+
+    try:
+        if not (
+            current_app.config.get("PLEX_URL") and current_app.config.get("PLEX_TOKEN")
+        ):
+            return False
+        enqueue_task(
+            AFTER_SCAN_TASK,
+            delay=AFTER_SCAN_DELAY,
+            job_id=safe_job_id(f"criterion_sync:{reason}"),
+        )
+        return True
+    except Exception:
+        current_app.logger.warning(traceback.format_exc())
+        return False

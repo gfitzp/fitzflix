@@ -19,7 +19,7 @@ import random
 import uuid
 
 from collections import namedtuple
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from flask import current_app
 from rq import get_current_job
@@ -163,6 +163,11 @@ TASKS = {
     ),
     "app.plex.plex_collections.sync_criterion_collection": TaskSpec(
         "maintenance", 600, "Syncing the Criterion collections into Plex"
+    ),
+    "app.plex.plex_collections.sync_criterion_after_scan": TaskSpec(
+        "maintenance",
+        600,
+        "Syncing the Criterion collections into Plex after a Plex scan",
     ),
     "app.plex.plex_watchlist.sync_plex_watchlist": TaskSpec(
         "maintenance", 900, "Syncing the Plex watchlist"
@@ -404,10 +409,38 @@ def _submit(
     if at_front:
         options["at_front"] = True
     if delay is None:
-        return target.enqueue(name, **options)
+        job = target.enqueue(name, **options)
+        # A job with arguments does only a part of the work of the task,
+        # for example 1 film. It is not a run of the scheduled task.
+        if not args and not kwargs:
+            record_task_run(name)
+        return job
     if not isinstance(delay, timedelta):
         delay = timedelta(seconds=delay)
     return target.enqueue_in(delay, name, **options)
+
+
+# The time of the last run of each task that the scheduler did not start,
+# as {task name: ISO time in UTC}. The scheduler queues its jobs itself and
+# keeps their times. The "Last ran" column of the System page shows the
+# later of the 2 times. The key has no TTL. TASKS limits its size.
+
+TASK_RUNS_KEY = "fitzflix:tasks:last-run"
+
+
+def record_task_run(name):
+    """Record that a full run of the task called name starts now."""
+
+    current_app.redis.hset(TASK_RUNS_KEY, name, datetime.now(timezone.utc).isoformat())
+
+
+def recorded_task_runs():
+    """Return {task name: time in UTC} of the runs that the scheduler did not start."""
+
+    return {
+        name.decode(): datetime.fromisoformat(when.decode())
+        for name, when in current_app.redis.hgetall(TASK_RUNS_KEY).items()
+    }
 
 
 # A failed job and its result stream expire after 30 days. Without
