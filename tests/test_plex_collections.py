@@ -818,6 +818,18 @@ def test_the_sync_after_a_scan_books_no_further_sync(app, monkeypatch, caplog):
         assert _booked_after_scan(app) == {}
 
 
+def test_the_sync_after_an_import_books_1_more_sync(app, monkeypatch):
+    """The folder scan of an import can fail. The next full scan finds the file."""
+
+    paths = _library(app)
+    plex_collections, _ = _setup(
+        app, monkeypatch, {"5": ("movie", "Movies", {"12": paths["web"]})}
+    )
+    assert plex_collections.sync_criterion_after_scan(again=True) is True
+    with app.app_context():
+        assert list(_booked_after_scan(app)) == ["criterion_sync_absent"]
+
+
 def test_a_film_that_1_library_has_is_not_absent(app, monkeypatch, caplog):
     """A second movie library without the film books no sync."""
 

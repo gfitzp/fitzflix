@@ -37,10 +37,11 @@ nothing. A film matches through any of its files. If many films have no
 Plex item, the match is broken. Then the task adds only. It does not
 empty the collection.
 
-Plex has no item for a new file until its next library scan. Thus, a sync
-that finds a selected film with no Plex item names the film in the log. It
-also books 1 more sync for the time after that scan. The import of a film
-with Criterion details books that sync too.
+Plex has no item for a new file until it scans the file. Thus, a sync that
+finds a selected film with no Plex item names the film in the log. It also
+books 1 more sync for the time after the next full scan. The import of a
+film asks Plex to scan the folder of the film. If the film has Criterion
+details, the import also books a sync for the time after that scan.
 """
 
 import os
@@ -80,10 +81,15 @@ ADD_BATCH = 100
 
 BOX_SET_MIN_FILMS = 2
 
-# The wait for the library scan of Plex that sees a new file. The scan
-# starts each 15 minutes and needs some minutes.
+# The wait for the full library scan of Plex that sees a new file. The
+# scan starts each 15 minutes and needs some minutes.
 
 AFTER_SCAN_DELAY = timedelta(minutes=ANALYZE_RETRY_MINUTES)
+
+# The wait for the folder scan that an import asks for. That scan needs
+# less than 1 second, but it waits behind a full scan that runs.
+
+AFTER_IMPORT_DELAY = timedelta(minutes=5)
 
 # The log names this many films with no Plex item. A broken match can
 # have hundreds of them.
@@ -361,36 +367,43 @@ def sync_criterion_collection():
     did not scan yet. Then 1 more sync follows the next scan."""
 
     with app.app_context():
-        absent = _sync_every_collection()
-        if absent:
-            booked = enqueue_criterion_sync_after_scan("absent")
-            current_app.logger.info(
-                _absent_text(absent)
-                + (
-                    f"The sync runs again in {ANALYZE_RETRY_MINUTES} minutes, "
-                    f"after the next scan of Plex"
-                    if booked
-                    else "The nightly sync tries again"
-                )
-            )
+        _sync_and_report(again=True)
         return True
 
 
-def sync_criterion_after_scan():
-    """Do the Criterion sync again after a library scan of Plex (a queue task).
+def sync_criterion_after_scan(again=False):
+    """Do the Criterion sync after a scan of Plex (a queue task).
 
     This task has a name of its own. Thus, a booked sync does not block
-    the Run now button of the System page. It books no further sync. A
-    film that Plex never finds must not keep the task in a loop."""
+    the Run now button of the System page. The sync after an import sets
+    again, because the folder scan of the import can fail. The sync after a
+    full scan books no further sync. A film that Plex never finds must not
+    keep the task in a loop."""
 
     with app.app_context():
         record_task_run(SYNC_TASK)
-        absent = _sync_every_collection()
-        if absent:
-            current_app.logger.info(
-                _absent_text(absent) + "The nightly sync tries again"
-            )
+        _sync_and_report(again)
         return True
+
+
+def _sync_and_report(again):
+    """Sync the collections, and name the selected films with no Plex item.
+
+    With again, such a film books 1 more sync after the next full scan."""
+
+    absent = _sync_every_collection()
+    if not absent:
+        return
+    booked = again and _book_sync("absent", AFTER_SCAN_DELAY)
+    current_app.logger.info(
+        _absent_text(absent)
+        + (
+            f"The sync runs again in {ANALYZE_RETRY_MINUTES} minutes, "
+            f"after the next scan of Plex"
+            if booked
+            else "The nightly sync tries again"
+        )
+    )
 
 
 def _absent_text(absent):
@@ -525,14 +538,21 @@ def enqueue_criterion_sync():
     enqueue_task(SYNC_TASK)
 
 
-def enqueue_criterion_sync_after_scan(reason):
-    """Book a sync for the time after the next library scan of Plex.
+def enqueue_criterion_sync_after_import(file_id):
+    """Book a sync for the time after the folder scan of an import.
 
-    Return True if the sync is booked. The reason is a part of the job
-    id. A second booking with the same reason replaces the first one. Each
-    import gives a reason of its own. Thus, a later import does not move
-    the sync of an earlier one. This function never raises, because the
-    import before it has already succeeded."""
+    Each import has a booking of its own. Thus, a later import does not
+    move the sync of an earlier one."""
+
+    return _book_sync(f"file-{file_id}", AFTER_IMPORT_DELAY, again=True)
+
+
+def _book_sync(reason, delay, **kwargs):
+    """Book a sync after a scan of Plex. Return True if it is booked.
+
+    The reason is a part of the job id. A second booking with the same
+    reason replaces the first one. This function never raises, because the
+    work before it has already succeeded."""
 
     try:
         if not (
@@ -541,8 +561,9 @@ def enqueue_criterion_sync_after_scan(reason):
             return False
         enqueue_task(
             AFTER_SCAN_TASK,
-            delay=AFTER_SCAN_DELAY,
+            delay=delay,
             job_id=safe_job_id(f"criterion_sync:{reason}"),
+            **kwargs,
         )
         return True
     except Exception:

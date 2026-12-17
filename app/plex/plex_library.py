@@ -27,6 +27,11 @@ holds more items than PLEX_TRASH_LIMIT. The second case also makes a
 health issue. The trash empties again on the first run that passes both
 checks.
 
+The import of a film or an episode also asks for a scan of its own folder.
+Plex then has the new file in some seconds, not at the next full scan. A
+scan of 1 folder does not empty the trash. The full scan does that, and it
+is the backstop for a folder scan that did not run.
+
 This module also owns the generic re-analyze. Every task that rewrites
 a library file IN PLACE calls enqueue_plex_analyze. Then Plex reads the
 file again immediately. It does not wait for its own scan and its
@@ -322,6 +327,73 @@ def refresh_plex_libraries():
         return True
 
 
+def scan_plex_folder(folder):
+    """Make Plex scan 1 library folder for new and removed files.
+
+    This is a queue task. It asks each movie or show section with a
+    location above the folder. A Plex that reaches the library by its own
+    mount paths gives no such section. Then the next full scan finds the
+    file. The task returns True in all cases. The import before it has
+    already succeeded.
+    """
+
+    with app.app_context():
+        if not (
+            current_app.config.get("PLEX_URL") and current_app.config.get("PLEX_TOKEN")
+        ):
+            return True
+
+        # Invariant: Plex scans no folder that this host cannot read. A
+        # scan against a dropped mount puts the files of the folder in the
+        # trash.
+
+        name = _tail(folder, 2)
+        if not volume_alive(_probe_target(folder)) or not os.path.isdir(folder):
+            current_app.logger.warning(
+                f"Plex folder scan: '{name}' is not readable now. The next full "
+                f"scan reads it"
+            )
+            return True
+
+        try:
+            payload = plex_get("/library/sections")
+            sections = [
+                section
+                for section in payload.get("MediaContainer", {}).get("Directory", [])
+                or []
+                if section.get("type") in SECTION_ITEM_TYPE
+                and _declares_parent(section, folder)
+            ]
+            for section in sections:
+                plex_command(
+                    "GET",
+                    f"/library/sections/{section['key']}/refresh",
+                    {"path": folder},
+                )
+                current_app.logger.info(
+                    f"Plex folder scan: '{name}' requested in '{section.get('title')}'"
+                )
+        except Exception:
+            current_app.logger.warning(traceback.format_exc())
+            return True
+
+        if not sections:
+            current_app.logger.info(
+                f"Plex folder scan: no Plex library declares a location above "
+                f"'{name}'. The next full scan reads it"
+            )
+        return True
+
+
+def _declares_parent(section, path):
+    """Return True if a declared location of the section is a parent of the path."""
+
+    return any(
+        path.startswith(location.rstrip("/") + os.sep)
+        for location in _section_locations(section)
+    )
+
+
 def _sections_holding(sections, wanted):
     """Return the sections that can hold these files.
 
@@ -338,11 +410,7 @@ def _sections_holding(sections, wanted):
     owning = [
         section
         for section in sections
-        if any(
-            path.startswith(location.rstrip("/") + os.sep)
-            for location in _section_locations(section)
-            for path in wanted
-        )
+        if any(_declares_parent(section, path) for path in wanted)
     ]
     return owning or sections
 
@@ -771,6 +839,22 @@ def enqueue_plex_film_refresh(film_folder):
         f"plex_film_refresh:{path_tag(film_folder)}",
         f"Refreshing '{os.path.basename(film_folder)}' in Plex",
         FILM_REFRESH_DELAY,
+    )
+
+
+def enqueue_plex_folder_scan(folder):
+    """Queue a Plex scan of the folder that got a new library file.
+
+    The import calls this after its commit. The episodes of 1 season that
+    come in a row share a scan that waits. The function never raises and
+    never blocks the caller."""
+
+    return _book_plex_job(
+        "app.plex.plex_library.scan_plex_folder",
+        folder,
+        f"plex_folder_scan:{path_tag(folder)}",
+        f"Scanning '{_tail(folder, 2)}' in Plex",
+        None,
     )
 
 

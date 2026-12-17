@@ -44,10 +44,11 @@ from app.media.tracks.scan import replace_track_rows
 from app.media import videos
 from app.media.importing import chain, filenames, follow_ups, localization, space
 from app.media.triage import reset_triage_state
-from app.plex.plex_collections import enqueue_criterion_sync_after_scan
+from app.plex.plex_collections import enqueue_criterion_sync_after_import
 from app.plex.plex_library import REPLACEMENT_ANALYZE_DELAY
 from app.plex.plex_library import enqueue_plex_analyze
 from app.plex.plex_library import enqueue_plex_film_refresh
+from app.plex.plex_library import enqueue_plex_folder_scan
 
 app = LocalProxy(get_app)
 
@@ -402,11 +403,13 @@ def finalize_localization(
 
             enqueue_plex_film_refresh(os.path.dirname(output_directory))
 
-        # A main feature can put its film into a Criterion collection of
-        # Plex. The sync matches the file path. Thus, it waits for the scan
-        # that gives Plex the new file. The reads of the row are in the step.
+        # A film or an episode is new to Plex until a scan of its folder.
+        # The booking of the scan never raises. The film can belong in a
+        # Criterion collection of Plex. The sync matches the file path.
+        # Thus, it runs after the scan. The reads of the row are in the step.
 
         else:
+            enqueue_plex_folder_scan(output_directory)
             follow_ups._follow_up(
                 output_file, "criterion sync", _book_criterion_sync, file
             )
@@ -418,7 +421,7 @@ def _book_criterion_sync(file):
 
     movie = file.movie
     if movie and (movie.criterion_spine_number or movie.criterion_set_title):
-        enqueue_criterion_sync_after_scan(f"file-{file.id}")
+        enqueue_criterion_sync_after_import(file.id)
 
 
 def _release_title_lock(lock):

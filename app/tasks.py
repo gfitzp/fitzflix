@@ -189,6 +189,7 @@ TASKS = {
     "app.criterion.criterion_now.poll_criterion_now": TaskSpec("maintenance", 300),
     "app.plex.plex_library.analyze_plex_media": TaskSpec("maintenance", 1800),
     "app.plex.plex_library.refresh_plex_film": TaskSpec("maintenance", 600),
+    "app.plex.plex_library.scan_plex_folder": TaskSpec("maintenance", 300),
     "app.plex.plex_selection.sync_plex_stream_selections": TaskSpec(
         "maintenance", 7200, "Matching the Plex track selection to the files"
     ),
