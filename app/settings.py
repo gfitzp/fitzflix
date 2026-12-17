@@ -86,8 +86,9 @@ SETTINGS = {
             "CREATE_FLAC_TWINS",
             "Create FLAC twins",
             "The import adds a FLAC twin to each lossless track, for players "
-            "that cannot play the original. Turn this off with a passthrough "
-            "player.",
+            "that cannot play the original. Turn this off if each player "
+            "passes the original through, or if Plex converts it to FLAC. "
+            "Then the import also leaves out the twins that a rip has.",
             "flag",
         ),
         Setting(

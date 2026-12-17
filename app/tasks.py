@@ -216,6 +216,9 @@ TASKS = {
     "app.media.tracks.audio_supplements.remux_audio_plan_task": TaskSpec(
         "transcode", "TRANSCODE_TASK_TIMEOUT"
     ),
+    "app.media.tracks.flac_twins.drop_flac_twins_task": TaskSpec(
+        "transcode", "TRANSCODE_TASK_TIMEOUT"
+    ),
     "app.media.triage.generate_triage_snapshots": TaskSpec("transcode", 7200),
     "app.media.triage.generate_audio_comparison": TaskSpec("transcode", 7200),
     "app.frames.extract_frame_task": TaskSpec("transcode", 600),

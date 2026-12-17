@@ -217,6 +217,10 @@ STAGES = {
         "Rebuilding audio",
         _basename_from_file_id,
     ),
+    "app.media.tracks.flac_twins.drop_flac_twins_task": (
+        "Removing FLAC twins",
+        _basename_from_file_id,
+    ),
     "app.archive.downloads.download_task": (
         "Restoring from S3",
         _basename_from_second_arg,

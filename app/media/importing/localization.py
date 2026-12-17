@@ -38,6 +38,7 @@ from app.media.tracks.scan import (
     get_subtitle_tracks_from_file,
 )
 from app.media.tracks.remux import library_stamp, stop_process, watch_mkvmerge_progress
+from app.media.tracks import flac_twins
 from app.media.tracks.audio_supplements import supplement_lossless_tracks
 from app.media import videos
 from app.media.importing import (
@@ -896,13 +897,15 @@ def _localize_matroska(work_path, hidden_output_file, output_directory, basename
     # Always keep the original for direct play and for future
     # passthrough. A file whose twins already exist (a MakeMKV "FLAC Plus
     # Original Audio" rip, or a re-download of a supplemented upload)
-    # passes through as it is. CREATE_FLAC_TWINS turns this step off for
-    # passthrough players.
+    # passes through as it is. With CREATE_FLAC_TWINS off, the library
+    # file has no twin. This step makes none, and the mkvmerge command
+    # below leaves out the twins of the rip.
 
-    if not get_setting("CREATE_FLAC_TWINS"):
-        current_app.logger.info(f"'{basename}' CREATE_FLAC_TWINS is off. No FLAC twins")
-    else:
+    create_twins = get_setting("CREATE_FLAC_TWINS")
+    if create_twins:
         supplement_lossless_tracks(work_path)
+    else:
+        current_app.logger.info(f"'{basename}' CREATE_FLAC_TWINS is off. No FLAC twins")
 
     # Sometimes the input mkv file has no track details, for example the
     # number of subtitle elements in a subtitle track. Fitzflix needs
@@ -1019,12 +1022,21 @@ def _localize_matroska(work_path, hidden_output_file, output_directory, basename
     else:
         current_app.logger.info(f"'{basename}' No subtitles whatsoever")
 
+    audio_args = ["-a", output_audio_langs]
+    if not create_twins:
+        audio_args = (
+            _audio_args_without_twins(
+                work_path, audio_tracks, str(output_audio_langs), basename, job
+            )
+            or audio_args
+        )
+
     mkvmerge_process = subprocess.Popen(
         build_localize_command(
             current_app.config["MKVMERGE_BIN"],
             work_path,
             hidden_output_file,
-            output_audio_langs,
+            audio_args,
             native_subtitle_language,
             subtitle_tracks,
             first_audio_foreign,
@@ -1038,24 +1050,63 @@ def _localize_matroska(work_path, hidden_output_file, output_directory, basename
     videos.wait_for_subprocess(mkvmerge_process, ok_returncodes=(0, 1))
 
 
+def _audio_args_without_twins(work_path, audio_tracks, audio_langs, basename, job):
+    """Return the mkvmerge arguments that leave out the FLAC twins of a rip, or None.
+
+    None means that the file has no twin in the languages of audio_langs.
+    mkvmerge selects the audio by language or by track id, not by both.
+    Thus, the arguments name the ids of the tracks in these languages. A
+    comparison that fails keeps the tracks. A spare FLAC track is no
+    reason to reject an import."""
+
+    languages = audio_langs.split(",")
+    kept = [
+        index
+        for index, track in enumerate(audio_tracks)
+        if any(same_language(track["language"], language) for language in languages)
+    ]
+    candidates = [
+        index for index in flac_twins.twin_candidates(audio_tracks) if index in kept
+    ]
+    if not candidates or any(track["streamorder"] is None for track in audio_tracks):
+        return None
+    report_progress(job, basename, "Comparing the FLAC twins")
+    try:
+        twins = flac_twins.proven_twins(work_path, candidates, basename)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        current_app.logger.warning(
+            f"'{basename}' Cannot compare the FLAC twins. They stay: "
+            + traceback.format_exc()
+        )
+        return None
+    if not twins:
+        return None
+    current_app.logger.info(
+        f"'{basename}' Leaving out the FLAC twin(s) in audio track(s) "
+        f"{', '.join(str(index + 1) for index in twins)}"
+    )
+    return flac_twins.audio_args_without(audio_tracks, kept, twins)
+
+
 def build_localize_command(
     mkvmerge,
     source,
     output,
-    audio_langs,
+    audio_args,
     native_language,
     subtitle_tracks,
     first_audio_foreign,
 ):
     """Return the mkvmerge command that localizes source into output.
 
-    audio_langs is the value of -a. With native-language subtitles, the
-    command keeps only those subtitles. Then, if the first audio track is
-    foreign, the first native-language subtitle track becomes the default
-    and the others do not. If the audio is native, no native-language
-    subtitle track is a default. Without native-language subtitles, the
-    command keeps no subtitles. The output has no title and no track
-    names. This function reads nothing and runs nothing."""
+    audio_args are the arguments that select the audio tracks. With
+    native-language subtitles, the command keeps only those subtitles.
+    Then, if the first audio track is foreign, the first native-language
+    subtitle track becomes the default and the others do not. If the
+    audio is native, no native-language subtitle track is a default.
+    Without native-language subtitles, the command keeps no subtitles.
+    The output has no title and no track names. This function reads
+    nothing and runs nothing."""
 
     native_tracks = [
         track
@@ -1074,7 +1125,8 @@ def build_localize_command(
     else:
         subtitles = ["--no-subtitles"]
     return (
-        [mkvmerge, "-o", output, "-a", audio_langs]
+        [mkvmerge, "-o", output]
+        + audio_args
         + subtitles
         + ["--title", "", "--track-name", "-1:", source]
     )

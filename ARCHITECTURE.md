@@ -155,6 +155,7 @@ One subject has only 1 file, and that file is in `app/` itself. The file `app/fr
 | `tracks/edits.py` | The edits of the tracks: flags, languages, order, and removal |
 | `tracks/remux.py` and `tracks/rewrite_guard.py` | The remux of a library file, and the checks around a rewrite |
 | `tracks/audio_supplements.py` | The second audio tracks for players that cannot decode a lossless track |
+| `tracks/flac_twins.py` and `tracks/audio_compare.py` | The FLAC twins that a file does not need, and the comparison of the decoded audio that proves a twin |
 | `atmos.py` | The second Atmos track that more players can decode |
 | `videos.py` | The code that all file tasks share: the copy with progress, the title lock, and the control of the command-line tools |
 | `file_ranking.py` | The rule that selects the best copy of a title |

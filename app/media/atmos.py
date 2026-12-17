@@ -58,7 +58,7 @@ from app.media import videos
 from app.archive.restores import refuse_while_restore_pending
 from app.metadata.tmdb_refresh import tmdb_refresh_pending
 from app.media.worker_recovery import note_job_state
-from app.media.tracks import scan
+from app.media.tracks import flac_twins, scan
 from app.archive import aws_clients
 from app.media.tracks import remux
 from app.archive.uploads import archive_library_file
@@ -188,12 +188,10 @@ def insertion_point(audio_tracks, source_index):
     the FLAC twin. That is the pair shape of the rip profile. If not,
     the position is directly before the source."""
 
-    if source_index > 0:
-        previous = audio_tracks[source_index - 1]
-        if previous.get("format") == "FLAC" and previous.get(
-            "language"
-        ) == audio_tracks[source_index].get("language"):
-            return source_index - 1
+    if source_index > 0 and flac_twins.in_twin_position(
+        audio_tracks[source_index - 1], audio_tracks[source_index]
+    ):
+        return source_index - 1
     return source_index
 
 

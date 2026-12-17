@@ -21,6 +21,7 @@ IN_PLACE_REWRITES = [
     ("app/media/atmos.py", "_atmos_finish"),
     ("app/media/tracks/edits.py", "mkvpropedit_unlocked"),
     ("app/media/tracks/audio_supplements.py", "_remux_audio_plan_unlocked"),
+    ("app/media/tracks/flac_twins.py", "_drop_flac_twins_unlocked"),
 ]
 
 

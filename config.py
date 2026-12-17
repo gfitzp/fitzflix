@@ -256,7 +256,8 @@ class Config(object):
     # Audio twins. The import gives each lossless track a FLAC twin, and
     # each TrueHD Atmos track an E-AC-3 Atmos twin. The twins are for
     # players that cannot pass the original bitstream through. Both are
-    # on by default. With a passthrough player, turn them off.
+    # on by default. With a passthrough player, turn them off. With the
+    # FLAC twins off, the import also leaves out the twins of a rip.
     CREATE_FLAC_TWINS                   = _on_by_default("CREATE_FLAC_TWINS")
     CREATE_ATMOS_TWINS                  = _on_by_default("CREATE_ATMOS_TWINS")
 

@@ -394,7 +394,7 @@ def test_build_localize_command(app, subtitles, foreign, expected):
     from app.media.importing.localization import build_localize_command
 
     command = build_localize_command(
-        "mkvmerge", "/in.mkv", "/out.mkv", "fre,eng", "eng", subtitles, foreign
+        "mkvmerge", "/in.mkv", "/out.mkv", ["-a", "fre,eng"], "eng", subtitles, foreign
     )
     assert command == (
         ["mkvmerge", "-o", "/out.mkv", "-a", "fre,eng"]

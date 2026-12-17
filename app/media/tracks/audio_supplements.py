@@ -21,7 +21,7 @@ from app.media.naming import hidden
 from app.settings import get_setting
 from app.plex.plex_library import enqueue_plex_analyze
 from app.media import videos
-from app.media.tracks import edits, remux, rewrite_guard, scan
+from app.media.tracks import edits, flac_twins, remux, rewrite_guard, scan
 from app.media.importing import space
 from app.media.importing.space import set_staging_reservation
 
@@ -54,18 +54,10 @@ def plan_audio_supplements(audio_tracks):
 
     plan = []
     for index, track in enumerate(audio_tracks):
-        if track.get("compression_mode") == "Lossless" and track.get("format") not in [
-            "FLAC",
-            "PCM",
-        ]:
-            previous = audio_tracks[index - 1] if index > 0 else None
-            twinned = (
-                previous is not None
-                and previous.get("format") == "FLAC"
-                and previous.get("language") == track.get("language")
-            )
-            if not twinned:
-                plan.append(("flac", index))
+        if flac_twins.takes_twin(track) and not (
+            index > 0 and flac_twins.in_twin_position(audio_tracks[index - 1], track)
+        ):
+            plan.append(("flac", index))
         plan.append(("copy", index))
     return plan
 

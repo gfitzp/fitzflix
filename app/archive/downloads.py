@@ -16,7 +16,9 @@ from app.media import naming
 from app.models import ArchivedOriginal, File
 from app.media import videos
 from app.archive import aws_clients, cdn, restores
+from app.media.tracks import rewrite_guard
 from app.plex.plex_library import enqueue_plex_analyze
+from app.settings import get_setting
 
 app = LocalProxy(get_app)
 
@@ -121,6 +123,7 @@ def download_task(
     # give-up ends the state, and the person can request again.
 
     booked = []
+    placed = []
     outcome = DOWNLOAD_GAVE_UP
     try:
         outcome = _download_task(
@@ -130,6 +133,7 @@ def download_task(
             transient_retries,
             volume_waits,
             booked,
+            placed,
             file_id,
         )
         # A give-up is a failure of the job. Each other status of
@@ -145,6 +149,69 @@ def download_task(
             )
             if not booked and not kept:
                 restores.end_restore_request(file_id)
+            if placed:
+                _follow_up_restored_file(file_id, placed[0])
+
+
+def _store_restored_size(file_id, library_path):
+    """Store the size of a restored library file on its record.
+
+    Return True if the size changed. The caller holds the title lock.
+
+    An archive in modified/ or transcoded/ can have the FLAC twins that
+    the library file lost. Invariant: a library file has the size of its
+    record. With an other size, the next sync would take the restored
+    file for a file from outside, and it would import and archive it
+    again. A fault only logs, because the file is in place."""
+
+    try:
+        size = os.path.getsize(library_path)
+        db.session.rollback()
+        file = db.session.get(File, file_id)
+        if file is None or file.filesize_bytes == size:
+            return False
+        rewrite_guard.record_filesize(file, size)
+        db.session.commit()
+        return True
+    except Exception:
+        db.session.rollback()
+        current_app.logger.error(
+            f"'{library_path}' Could not store the size of the restored file: "
+            + traceback.format_exc()
+        )
+        return False
+
+
+def _follow_up_restored_file(file_id, size_changed):
+    """Queue the jobs that a file needs after a restore straight into the library.
+
+    Such a restore does not go through the import. With a new size, a
+    scan reads the track rows again. With CREATE_FLAC_TWINS off, the
+    FLAC twins of the archive leave the file again. The pending restore
+    is over when this runs. Thus, the removal does not refuse. A fault
+    only logs, because the restore is done."""
+
+    try:
+        file = db.session.get(File, file_id)
+        if file is None:
+            return
+        if size_changed:
+            enqueue_task(
+                "app.media.tracks.scan.track_metadata_scan_task",
+                file_id,
+                description=f"{file.basename} – Scanning track metadata",
+            )
+        if not get_setting("CREATE_FLAC_TWINS"):
+            enqueue_task(
+                "app.media.tracks.flac_twins.drop_flac_twins_task",
+                file_id,
+                description=f"'{file.basename}' — Removing the FLAC twins",
+            )
+    except Exception:
+        current_app.logger.error(
+            f"File {file_id}: could not queue the jobs after the restore: "
+            + traceback.format_exc()
+        )
 
 
 def _download_task(
@@ -154,13 +221,15 @@ def _download_task(
     transient_retries,
     volume_waits,
     booked,
+    placed,
     file_id,
 ):
     """Run download_task. Return the status of aws_download, True or False.
 
     file_id is the row of the key, or None. A booked retry appends True
-    to booked. A give-up that leaves the SQS message returns
-    DOWNLOAD_GAVE_UP."""
+    to booked. A file that is in its library path appends to placed. The
+    value is True if its size is not the size of the record before. A
+    give-up that leaves the SQS message returns DOWNLOAD_GAVE_UP."""
 
     with app.app_context():
         job = get_current_job()
@@ -375,6 +444,11 @@ def _download_task(
                 )
             return target
 
+        def after_place(target):
+            """Note the file that is in the library now. The title lock is held."""
+
+            placed.append(_store_restored_size(file_id, target))
+
         report_progress(job, basename, "Downloading from AWS", percent=None)
 
         try:
@@ -387,6 +461,7 @@ def _download_task(
                 sqs_receipt_handle,
                 place_at=place_at,
                 before_place=before_place if place_at else None,
+                after_place=after_place if place_at else None,
             )
 
         except PlacementDeferred as e:
@@ -714,6 +789,7 @@ def aws_download(
     sqs_receipt_handle=None,
     place_at=None,
     before_place=None,
+    after_place=None,
 ):
     """Download an object from AWS S3 storage.
 
@@ -740,6 +816,8 @@ def aws_download(
     the next try. Any other error deletes the download and
     propagates. The caller decides about the SQS message. If it returns
     a path, the placement goes there, not to place_at.
+
+    after_place gets the path of the file after a direct placement.
     """
 
     retry = MAX_DOWNLOAD_RETRIES
@@ -954,6 +1032,8 @@ def aws_download(
                         raise
                 place_in_library(destination, target, progress.size, basename)
                 cdn._remove_partial_etag(destination)
+                if after_place:
+                    after_place(target)
             elif not place_restored_import(destination, basename):
                 enqueue_task(
                     "app.archive.downloads.place_restored_import_task",
