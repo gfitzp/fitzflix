@@ -42,6 +42,10 @@ MAX_HEAD_BYTES = 256 * 2**20
 MAX_GAP_FRAMES = 48000
 MAX_SPLICES = 16
 
+# A disc track can also have a time gap with no audio at all. The time
+# stamps of the file keep it, but a decode gives no samples for it. MakeMKV
+# fills the gap in the FLAC with digital silence, also for many seconds.
+
 BLOCK_FRAMES = 2**17
 SAMPLE_BYTES = 4
 
@@ -177,6 +181,20 @@ def _align(first, second, frame, limit):
     return None
 
 
+def _skip_silence(decoded, frame):
+    """Move a decode to its next frame that is not digital silence."""
+
+    size = BLOCK_FRAMES * frame
+    while True:
+        block = decoded.read(size)
+        sound = block.lstrip(b"\0")
+        if sound:
+            silent = (len(block) - len(sound)) // frame * frame
+            decoded.give_back(block[silent:])
+        if sound or len(block) < size:
+            return
+
+
 def _first_difference(one, two, frame):
     """Return the byte offset of the first frame that differs in 2 blocks."""
 
@@ -194,9 +212,21 @@ def _cross_splice(first, second, frame):
     """Move 2 decodes from a difference to the same sample after it.
 
     Return False if the audio does not become the same again in
-    MAX_GAP_FRAMES. At the end of the tracks, a short rest is enough."""
+    MAX_GAP_FRAMES. One of the tracks can also have more digital silence
+    there, of any length. At the end of the tracks, a short rest is
+    enough."""
 
     found = _align(first, second, frame, MAX_GAP_FRAMES * frame)
+    if found is None:
+        for decoded in (first, second):
+            _skip_silence(decoded, frame)
+            decoded.look(ANCHOR_FRAMES * frame, ANCHOR_FRAMES * frame)
+        one, two = (
+            decoded.pending[: ANCHOR_FRAMES * frame] for decoded in (first, second)
+        )
+        if one == two:
+            return True
+        found = _align(first, second, frame, MAX_GAP_FRAMES * frame)
     if found is not None:
         start, lag = found
         second.read(start)
@@ -209,8 +239,8 @@ def _cross_splice(first, second, frame):
 def _same_to_the_end(first, second, frame):
     """Return True if 2 aligned decodes have the same samples up to the end of one.
 
-    The other one can go on for MAX_TAIL_FRAMES at most. The tracks can
-    differ at MAX_SPLICES places."""
+    The other one can go on with silence, and then for MAX_TAIL_FRAMES at
+    most. The tracks can differ at MAX_SPLICES places."""
 
     size = BLOCK_FRAMES * frame
     splices = 0
@@ -229,24 +259,29 @@ def _same_to_the_end(first, second, frame):
             continue
         if len(one) == len(two) == size:
             continue
-        longer = first if len(one) > len(two) else second
-        tail = abs(len(one) - len(two))
-        tail += len(longer.read(MAX_TAIL_FRAMES * frame + 1))
-        return tail <= MAX_TAIL_FRAMES * frame
+        longer, rest = (
+            (first, one[common:]) if len(one) > common else (second, two[common:])
+        )
+        longer.give_back(rest)
+        _skip_silence(longer, frame)
+        tail = MAX_TAIL_FRAMES * frame
+        return len(longer.read(tail + 1)) <= tail
 
 
 def same_audio(file_path, first_position, second_position):
-    """Return True if 2 audio tracks of a file decode to the same samples.
+    """Return True if the second track has all the audio of the first one.
 
     The positions count the audio tracks from 0. The comparison reads
     both tracks from the start to the end. The channel count and the
     sample rate must be the same too. The 2 decodes can start
     MAX_LAG_FRAMES apart.
 
-    Invariant: True means that the samples of one track are in the other
-    one, in the same order. The limits permit only a short difference at
-    the start, at the end, and at a join of the disc. A decode that fails
-    raises. It is no proof in either direction."""
+    Invariant: True means that the samples of the first track are in the
+    second one, in the same order. The limits permit only a short
+    difference at the start, at the end, and at a join of the disc. More
+    than that can be missing from the second track only if it is digital
+    silence. A decode that fails raises. It is no proof in either
+    direction."""
 
     first = second = None
     try:

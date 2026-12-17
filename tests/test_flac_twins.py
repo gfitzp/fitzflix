@@ -184,6 +184,53 @@ def test_a_join_of_the_disc_moves_the_rest_of_the_track(app, samples, drop, same
     assert _same(app, samples(f"join{drop}", flac_filter=_join(drop))) is same
 
 
+def _fill(at, fill="anullsrc=r=48000:cl=stereo", rest="anull"):
+    """Return the filter that puts 3 seconds of fill into the FLAC at a second."""
+
+    first = int(at * 48000)
+    return (
+        "aformat=sample_fmts=s16:channel_layouts=stereo,asplit[a][b];"
+        f"[a]atrim=end_sample={first}[c];"
+        f"{fill},aformat=sample_fmts=s16:channel_layouts=stereo,"
+        "atrim=end_sample=144000[s];"
+        f"[b]atrim=start_sample={first},asetpts=N/SR/TB,{rest}[d];"
+        "[c][s][d]concat=n=3:v=0:a=1,asetnsamples=4096:p=0"
+    )
+
+
+@pytest.mark.parametrize("at", [0.01, 6])
+def test_the_flac_can_have_silence_that_the_original_does_not_have(app, samples, at):
+    """MakeMKV fills a time gap of the disc track with silence in the FLAC."""
+
+    assert _same(app, samples(f"fill{at}", flac_filter=_fill(at))) is True
+
+
+def test_a_silent_gap_in_a_silent_end_is_the_same(app, samples):
+    """The end of a film is often silent, and silence gives no anchor."""
+
+    source = "anoisesrc=d=8:r=48000:seed=4,apad=pad_dur=4"
+    path = samples("silentend", source=source, flac_filter=_fill(9))
+    assert _same(app, path) is True
+
+
+def test_a_gap_that_is_not_silent_is_not_the_same(app, samples):
+    """Audio that only the FLAC has must stay, also when it is very quiet."""
+
+    quiet = "anoisesrc=r=48000:seed=9:a=0.0005"
+    path = samples("quietfill", flac_filter=_fill(6, fill=quiet))
+    assert _same(app, path) is False
+
+
+def test_other_audio_after_a_silent_gap_is_not_the_same(app, samples):
+    path = samples("fillother", flac_filter=_fill(6, rest="volume=0.5"))
+    assert _same(app, path) is False
+
+
+def test_a_flac_that_is_silent_to_its_end_is_not_the_same(app, samples):
+    path = samples("mute", flac_filter="volume=0:enable='gt(t,6)'")
+    assert _same(app, path) is False
+
+
 def test_a_short_difference_in_the_last_second_is_a_tail(app, samples):
     path = samples("last", flac_filter="volume=0:enable='gt(t,11.5)'")
     assert _same(app, path) is True
