@@ -268,6 +268,23 @@ def _same_to_the_end(first, second, frame):
         return len(longer.read(tail + 1)) <= tail
 
 
+def same_layout(file_path, first_position, second_position):
+    """Return True if 2 audio tracks have the same channel count and sample rate.
+
+    This reads only the start of the file. Tracks with an other layout
+    cannot have the same audio."""
+
+    first = second = None
+    try:
+        first = _Decoded(file_path, first_position)
+        second = _Decoded(file_path, second_position)
+        return (first.channels, first.rate) == (second.channels, second.rate)
+    finally:
+        for decoded in (first, second):
+            if decoded is not None:
+                decoded.stop()
+
+
 def same_audio(file_path, first_position, second_position):
     """Return True if the second track has all the audio of the first one.
 

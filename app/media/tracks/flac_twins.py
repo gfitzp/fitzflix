@@ -11,6 +11,7 @@ surround mix.
 """
 
 import os
+import subprocess
 from datetime import datetime, timezone
 from pymediainfo import MediaInfo
 from rq import get_current_job
@@ -162,6 +163,22 @@ def _check_new_file(source_layout, dropped_uids, output):
         raise RuntimeError(f"The duration changed from {duration} to {new_duration} ms")
 
 
+def _could_have_a_twin(path, candidates, name):
+    """Return False if no candidate has the layout of the track after it.
+
+    The check reads only the start of the library file. Thus, a file with
+    only an other mix in the position of a twin is not copied to staging.
+    A check that fails is no proof. Then the full comparison decides."""
+
+    try:
+        return any(
+            audio_compare.same_layout(path, index, index + 1) for index in candidates
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        current_app.logger.warning(f"'{name}' Cannot read the audio layouts: {e}")
+        return True
+
+
 def _drop_flac_twins_unlocked(file_id):
     """Remove the FLAC twins of 1 library file. The caller must hold the title lock.
 
@@ -196,7 +213,8 @@ def _drop_flac_twins_unlocked(file_id):
             chain.enqueue_localization(path)
             return False
 
-        if not twin_candidates(scan.get_audio_tracks_from_file(path)):
+        candidates = twin_candidates(scan.get_audio_tracks_from_file(path))
+        if not candidates or not _could_have_a_twin(path, candidates, name):
             current_app.logger.info(f"'{name}' Has no FLAC twin")
             return True
 

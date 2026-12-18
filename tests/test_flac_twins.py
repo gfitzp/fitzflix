@@ -457,6 +457,34 @@ def test_the_removal_keeps_an_original_mono_mix(app, library_file, mono_mix):
     assert library_file.analyzed == []
 
 
+def test_an_other_layout_stops_the_removal_before_the_copy(
+    app, library_file, monkeypatch, mono_mix
+):
+    from app.media.tracks import remux
+
+    def no_remux(*args, **kwargs):
+        raise AssertionError("The file must not go to staging")
+
+    monkeypatch.setattr(remux, "remux_file", no_remux)
+    file_id, path = library_file(mono_mix, "Drop Layout")
+    assert _drop(app, file_id) is True
+    assert _formats(app, path) == WITH_TWIN
+
+
+def test_a_layout_check_that_fails_leaves_the_decision_to_the_comparison(
+    app, library_file, monkeypatch, twin
+):
+    from app.media.tracks import audio_compare
+
+    def broken(*args):
+        raise RuntimeError("no header")
+
+    monkeypatch.setattr(audio_compare, "same_layout", broken)
+    file_id, path = library_file(twin, "Drop Broken Layout")
+    assert _drop(app, file_id) is True
+    assert _formats(app, path) == WITHOUT_TWIN
+
+
 def test_the_removal_does_nothing_with_the_setting_on(
     app, library_file, monkeypatch, twin
 ):
