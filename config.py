@@ -95,8 +95,8 @@ def _hdr_import_mode():
 OFF_VALUES = ("0", "false", "no", "off")
 
 
-def _on_by_default(name, default=True):
-    """Return an on/off setting that the environment can turn off.
+def _on_off(name, default):
+    """Return an on/off setting that the environment can turn on or off.
 
     Without the name, the default applies. With the name, the setting
     is off for 0, false, no, or off, and on for each other value."""
@@ -227,7 +227,7 @@ class Config(object):
     # AWS configuration
     # On by default when the AWS upload settings are all in .env. Without
     # them, each upload fails. Thus, the default is off.
-    ARCHIVE_ORIGINAL_MEDIA              = _on_by_default("ARCHIVE_ORIGINAL_MEDIA", _aws_uploads_configured())
+    ARCHIVE_ORIGINAL_MEDIA              = _on_off("ARCHIVE_ORIGINAL_MEDIA", _aws_uploads_configured())
     AWS_BUCKET                          = os.environ.get("AWS_BUCKET") or None
     AWS_ACCESS_KEY                      = os.environ.get("AWS_ACCESS_KEY") or None
     AWS_SECRET_KEY                      = os.environ.get("AWS_SECRET_KEY") or None
@@ -253,13 +253,14 @@ class Config(object):
     CDN_PRIVATE_KEY                     = os.environ.get("CDN_PRIVATE_KEY") or None
     CDN_URL_EXPIRY                      = int(os.environ.get("CDN_URL_EXPIRY") or 3600)
 
-    # Audio twins. The import gives each lossless track a FLAC twin, and
-    # each TrueHD Atmos track an E-AC-3 Atmos twin. The twins are for
-    # players that cannot pass the original bitstream through. Both are
-    # on by default. With a passthrough player, turn them off. With the
-    # FLAC twins off, the import also leaves out the twins of a rip.
-    CREATE_FLAC_TWINS                   = _on_by_default("CREATE_FLAC_TWINS")
-    CREATE_ATMOS_TWINS                  = _on_by_default("CREATE_ATMOS_TWINS")
+    # Audio twins. The import can give each lossless track a FLAC twin,
+    # and each TrueHD Atmos track an E-AC-3 Atmos twin. The twins are for
+    # players that cannot play the original track. Both are off by
+    # default: an import adds a track only when the admin asked for it.
+    # With the FLAC twins off, the import also leaves out the twins of a
+    # rip.
+    CREATE_FLAC_TWINS                   = _on_off("CREATE_FLAC_TWINS", False)
+    CREATE_ATMOS_TWINS                  = _on_off("CREATE_ATMOS_TWINS", False)
 
     # What an import with HDR or BT.2020 colors becomes.
     # "sdr-1080p" and "sdr-2160p" archive the original to S3 untouched.

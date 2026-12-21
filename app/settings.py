@@ -85,10 +85,10 @@ SETTINGS = {
         Setting(
             "CREATE_FLAC_TWINS",
             "Create FLAC twins",
-            "The import adds a FLAC twin to each lossless track, for players "
-            "that cannot play the original. Turn this off if each player "
-            "passes the original through, or if Plex converts it to FLAC. "
-            "Then the import also leaves out the twins that a rip has.",
+            "The import adds a FLAC twin to each lossless track. This is off "
+            "by default. Turn it on only for a player that cannot play the "
+            "original and that gets no FLAC from Plex. While this is off, "
+            "the import also leaves out the twins that a rip has.",
             "flag",
         ),
         Setting(
@@ -109,9 +109,10 @@ SETTINGS = {
         Setting(
             "CREATE_ATMOS_TWINS",
             "Create E-AC-3 Atmos twins",
-            "The import adds an E-AC-3 Atmos twin to each TrueHD Atmos track, "
-            "for players that cannot play TrueHD. Each twin costs some "
-            "MediaConvert time. Turn this off with a passthrough player.",
+            "The import adds an E-AC-3 Atmos twin to each TrueHD Atmos track. "
+            "This is off by default. Turn it on for a player that cannot play "
+            "TrueHD Atmos. Each twin costs some MediaConvert time, and the "
+            "step needs the Atmos settings in .env.",
             "flag",
         ),
         Setting(

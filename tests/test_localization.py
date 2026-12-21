@@ -1759,6 +1759,7 @@ def test_finalize_gives_the_staged_copy_to_the_atmos_job(
     import app.media.atmos as atmos
 
     separate_library_volume(app, monkeypatch)
+    monkeypatch.setitem(app.config, "CREATE_ATMOS_TWINS", True)
     monkeypatch.setattr(atmos, "STAGED_HANDOFF_RESERVE_BYTES", reserve)
     offers = []
     queues = []

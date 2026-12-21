@@ -32,7 +32,7 @@ def _settings_that_config_reads():
     with open(CONFIG, encoding="utf-8") as f:
         source = f.read()
     names = re.findall(r'os\.environ\.get\(\s*"([A-Z0-9_]+)"', source)
-    names += re.findall(r'_on_by_default\(\s*"([A-Z0-9_]+)"', source)
+    names += re.findall(r'_on_off\(\s*"([A-Z0-9_]+)"', source)
     return sorted(set(names))
 
 

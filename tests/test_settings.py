@@ -75,7 +75,9 @@ def test_env_locked_reads_presence_for_flags_and_values_for_tunables(monkeypatch
         ("NO", False),
     ],
 )
-def test_on_by_default_flags_turn_off_only_for_an_off_value(monkeypatch, raw, expected):
+def test_an_on_off_setting_is_off_only_for_an_off_value(monkeypatch, raw, expected):
+    """A value in the environment wins over each default. No value gives the default."""
+
     import config
 
     if raw is None:
@@ -83,7 +85,36 @@ def test_on_by_default_flags_turn_off_only_for_an_off_value(monkeypatch, raw, ex
     else:
         monkeypatch.setenv("CREATE_FLAC_TWINS", raw)
 
-    assert config._on_by_default("CREATE_FLAC_TWINS") is expected
+    for default in (True, False):
+        wanted = default if raw is None else expected
+        assert config._on_off("CREATE_FLAC_TWINS", default) is wanted
+
+
+def test_the_twin_settings_are_off_when_nobody_set_them(monkeypatch):
+    """An import adds a track only when the admin asked for it.
+
+    The test reads config.py again with no twin setting in the
+    environment and with no .env file."""
+
+    import os
+    import runpy
+
+    import config
+
+    path = os.path.abspath(config.__file__)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    for name in ("CREATE_FLAC_TWINS", "CREATE_ATMOS_TWINS"):
+        monkeypatch.delenv(name, raising=False)
+
+    fresh = runpy.run_path(path)["Config"]
+    assert fresh.CREATE_FLAC_TWINS is False
+    assert fresh.CREATE_ATMOS_TWINS is False
+
+    monkeypatch.setenv("CREATE_ATMOS_TWINS", "1")
+    monkeypatch.setenv("CREATE_FLAC_TWINS", "off")
+    fresh = runpy.run_path(path)["Config"]
+    assert fresh.CREATE_ATMOS_TWINS is True
+    assert fresh.CREATE_FLAC_TWINS is False
 
 
 @pytest.mark.parametrize("aws", [True, False])
@@ -99,9 +130,9 @@ def test_archive_default_follows_the_aws_settings(monkeypatch, aws):
     default = config._aws_uploads_configured()
 
     assert default is aws
-    assert config._on_by_default("ARCHIVE_ORIGINAL_MEDIA", default) is aws
+    assert config._on_off("ARCHIVE_ORIGINAL_MEDIA", default) is aws
     monkeypatch.setenv("ARCHIVE_ORIGINAL_MEDIA", "0")
-    assert config._on_by_default("ARCHIVE_ORIGINAL_MEDIA", default) is False
+    assert config._on_off("ARCHIVE_ORIGINAL_MEDIA", default) is False
 
 
 def test_precedence_env_then_page_then_default(app, monkeypatch):
@@ -148,11 +179,11 @@ def test_cache_holds_for_some_seconds(app, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(settings.time, "monotonic", lambda: clock[0])
     with app.app_context():
-        assert settings.get_setting("CREATE_FLAC_TWINS") is True
-        _store(app, "CREATE_FLAC_TWINS", "0", expire=False)
-        assert settings.get_setting("CREATE_FLAC_TWINS") is True
-        clock[0] += settings.CACHE_SECONDS
         assert settings.get_setting("CREATE_FLAC_TWINS") is False
+        _store(app, "CREATE_FLAC_TWINS", "1", expire=False)
+        assert settings.get_setting("CREATE_FLAC_TWINS") is False
+        clock[0] += settings.CACHE_SECONDS
+        assert settings.get_setting("CREATE_FLAC_TWINS") is True
 
 
 def test_the_page_shows_a_save_of_another_worker_at_once(
@@ -227,25 +258,24 @@ def _form(app, client, **changes):
 
 
 def test_save_stores_only_the_changes_and_logs_them(app, admin_client, log_capture):
-    data = _form(app, admin_client, CREATE_ATMOS_TWINS=False, LOG_DIGEST_THRESHOLD=25)
+    data = _form(app, admin_client, CREATE_ATMOS_TWINS=True, LOG_DIGEST_THRESHOLD=25)
 
     response = admin_client.post("/settings", data=data)
 
     assert response.status_code == 302
-    assert _stored(app, "CREATE_ATMOS_TWINS") == "0"
+    assert _stored(app, "CREATE_ATMOS_TWINS") == "1"
     assert _stored(app, "LOG_DIGEST_THRESHOLD") == "25"
     assert _stored(app, "CREATE_FLAC_TWINS") is None
     assert _stored(app, "DISK_ALERT_FREE_GB") is None
     messages = [r.getMessage() for r in log_capture if r.levelno == logging.INFO]
     assert any(
-        ADMIN_EMAIL in m and "CREATE_ATMOS_TWINS" in m and "False" in m
-        for m in messages
+        ADMIN_EMAIL in m and "CREATE_ATMOS_TWINS" in m and "True" in m for m in messages
     )
 
     from app.settings import get_setting
 
     with app.app_context():
-        assert get_setting("CREATE_ATMOS_TWINS") is False
+        assert get_setting("CREATE_ATMOS_TWINS") is True
         assert get_setting("LOG_DIGEST_THRESHOLD") == 25
 
 
@@ -282,7 +312,7 @@ def test_a_stored_value_above_a_new_limit_does_not_block_a_save(
 
 def test_post_that_changes_a_locked_setting_is_refused(app, admin_client, monkeypatch):
     monkeypatch.setitem(app.config, "ENV_LOCKED", frozenset({"CREATE_FLAC_TWINS"}))
-    data = _form(app, admin_client, CREATE_ATMOS_TWINS=False)
+    data = _form(app, admin_client, CREATE_ATMOS_TWINS=True)
     data["CREATE_FLAC_TWINS"] = "y"
 
     response = admin_client.post("/settings", data=data, follow_redirects=True)
@@ -405,7 +435,7 @@ def test_reset_of_a_locked_setting_is_refused(app, admin_client, monkeypatch):
 
 
 def test_post_without_csrf_is_refused(app, admin_client):
-    data = _form(app, admin_client, CREATE_FLAC_TWINS=False)
+    data = _form(app, admin_client, CREATE_FLAC_TWINS=True)
     del data["csrf_token"]
 
     response = admin_client.post("/settings", data=data, follow_redirects=True)
@@ -494,7 +524,7 @@ def test_a_database_fault_keeps_the_last_values_for_some_seconds(
     clock = [1000.0]
     monkeypatch.setattr(settings.time, "monotonic", lambda: clock[0])
     with app.app_context():
-        assert settings.get_setting("CREATE_FLAC_TWINS") is True
+        assert settings.get_setting("CREATE_FLAC_TWINS") is False
         clock[0] += settings.CACHE_SECONDS
 
         def broken_connect(*args, **kwargs):
@@ -503,7 +533,7 @@ def test_a_database_fault_keeps_the_last_values_for_some_seconds(
         monkeypatch.setattr(db.engine, "connect", broken_connect)
         caplog.clear()
         for _ in range(5):
-            assert settings.get_setting("CREATE_FLAC_TWINS") is True
+            assert settings.get_setting("CREATE_FLAC_TWINS") is False
         warnings = [
             r for r in caplog.records if "Cannot read the page settings" in r.message
         ]
