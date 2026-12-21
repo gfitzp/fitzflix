@@ -67,6 +67,9 @@ def test_the_supplement_task_reports_at_most_99(app, monkeypatch, tmp_path):
     monkeypatch.setattr(videos, "wait_for_subprocess", lambda process, *a, **k: None)
     monkeypatch.setattr(audio_supplements, "copy_image_attachments", lambda *args: None)
     monkeypatch.setattr(
+        audio_supplements, "add_track_statistics_tags", lambda path: None
+    )
+    monkeypatch.setattr(
         remux,
         "report_progress",
         lambda job, name, activity, percent=-1: reported.append(percent),

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+from collections import deque
 from datetime import datetime, timezone
 from pymediainfo import MediaInfo
 from rq import get_current_job
@@ -173,6 +174,92 @@ def ffmpeg_progress(line, duration, previous):
     return min(99, int(elapsed / duration * 100))
 
 
+def add_track_statistics_tags(path):
+    """Count the size tags of each track of a Matroska file again, in place."""
+
+    result = subprocess.run(
+        [current_app.config["MKVPROPEDIT_BIN"], "--add-track-statistics-tags", path],
+        capture_output=True,
+        text=True,
+    )
+    videos.wait_for_subprocess(result, ok_returncodes=(0, 1))
+
+
+def run_audio_pass(source, output, plan, on_line=None):
+    """Write output: the file at source with its audio built to the plan.
+
+    Invariant: each audio track of a file that this function writes has
+    size tags (NUMBER_OF_BYTES, BPS) that are counted from that track.
+    The bitrate that Fitzflix records for a track comes from those tags.
+    ffmpeg gives a new FLAC track the tags of the track that it decoded,
+    or no tags. Thus, mkvpropedit counts the tags of the output after
+    ffmpeg. Each ffmpeg audio pass goes through this function.
+
+    The video, the subtitles, and the attachments stay as they are.
+    on_line gets each line that ffmpeg prints. A failure of ffmpeg puts
+    its last lines in the log and raises CalledProcessError. A stop of
+    the job ends ffmpeg. The caller removes a partial output."""
+
+    name = os.path.basename(source)
+    audio_args = build_supplement_args(plan)
+    current_app.logger.info(f"'{name}' Audio map: {audio_args}")
+    process = subprocess.Popen(
+        [
+            current_app.config["FFMPEG_BIN"],
+            "-y",
+            "-i",
+            source,
+            # "V" is each video track, but not an attached picture.
+            # ffmpeg shows a cover-art attachment as a video stream.
+            # With "v", it became a second video track.
+            # copy_image_attachments adds the cover again.
+            "-map",
+            "0:V",
+            "-c:v",
+            "copy",
+        ]
+        + audio_args
+        + [
+            "-map",
+            "0:s:?",
+            "-c:s",
+            "copy",
+            # The attachments: the fonts of styled ASS subtitles.
+            # Without this map, ffmpeg dropped them.
+            "-map",
+            "0:t?",
+            "-c:t",
+            "copy",
+            output,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        bufsize=1,
+    )
+    last_lines = deque(maxlen=20)
+    try:
+        for line in process.stdout:
+            last_lines.append(line)
+            if on_line is not None:
+                on_line(line)
+        try:
+            videos.wait_for_subprocess(process)
+        except subprocess.CalledProcessError:
+            current_app.logger.warning(
+                f"'{name}' ffmpeg failed: {''.join(last_lines)[-500:]}"
+            )
+            raise
+    except BaseException:
+        # A job timeout leaves ffmpeg writing, so stop it first.
+
+        if process.poll() is None:
+            process.kill()
+        raise
+    copy_image_attachments(source, output)
+    add_track_statistics_tags(output)
+
+
 def supplement_lossless_tracks(file_path):
     """Give each lossless non-FLAC/PCM audio track a FLAC twin before it.
 
@@ -187,7 +274,6 @@ def supplement_lossless_tracks(file_path):
 
     with app.app_context():
         temp_flac_file = None
-        flac_track_process = None
         try:
             job = get_current_job()
 
@@ -235,59 +321,25 @@ def supplement_lossless_tracks(file_path):
                 f"'{basename}' Supplementing {conversions} lossless "
                 f"track{'s' if conversions != 1 else ''} with FLAC"
             )
-            audio_args = build_supplement_args(plan)
-            current_app.logger.info(f"Audio map: {audio_args}")
             temp_flac_file = f"{dirname}/.{basename}"
-
-            flac_track_process = subprocess.Popen(
-                [
-                    current_app.config["FFMPEG_BIN"],
-                    "-y",
-                    "-i",
-                    file_path,
-                    # "V" is each video track, but not an attached
-                    # picture. ffmpeg shows a cover-art attachment as a
-                    # video stream. With "v", it became a second video
-                    # track. copy_image_attachments adds the cover again.
-                    "-map",
-                    "0:V",
-                    "-c:v",
-                    "copy",
-                ]
-                + audio_args
-                + [
-                    "-map",
-                    "0:s:?",
-                    "-c:s",
-                    "copy",
-                    # The attachments: the fonts of styled ASS subtitles.
-                    # Without this map, ffmpeg dropped them.
-                    "-map",
-                    "0:t?",
-                    "-c:t",
-                    "copy",
-                    temp_flac_file,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                universal_newlines=True,
-                bufsize=1,
-            )
             progress = 0
-            previous_percent = None
-            for line in flac_track_process.stdout:
+            logged = None
+
+            def report(line):
+                """Log each new percent of ffmpeg, and report each line."""
+
+                nonlocal progress, logged
                 progress = ffmpeg_progress(line, file_duration, progress)
-                if previous_percent != progress:
+                if logged != progress:
                     current_app.logger.info(
                         f"'{basename}' Supplementing lossless tracks with FLAC: {progress}%"
                     )
-                    previous_percent = progress
+                    logged = progress
                 report_progress(
                     job, basename, "Supplementing lossless tracks with FLAC", progress
                 )
 
-            videos.wait_for_subprocess(flac_track_process)
-            copy_image_attachments(file_path, temp_flac_file)
+            run_audio_pass(file_path, temp_flac_file, plan, report)
 
             current_app.logger.info(f"'{basename}' Supplemented lossless tracks")
             current_app.logger.info(f"Moving '{temp_flac_file}' to '{file_path}'")
@@ -297,11 +349,8 @@ def supplement_lossless_tracks(file_path):
             current_app.logger.error(traceback.format_exc())
 
             # The partial output is as large as the file. The cleanup of the
-            # import does not know its name. A job timeout leaves ffmpeg
-            # writing, so stop it first.
+            # import does not know its name.
 
-            if flac_track_process is not None and flac_track_process.poll() is None:
-                flac_track_process.kill()
             if temp_flac_file and os.path.exists(temp_flac_file):
                 try:
                     os.remove(temp_flac_file)
@@ -413,32 +462,8 @@ def _remux_audio_plan_unlocked(file_id, plan):
                     f"'{basename}' plan references a missing audio track"
                 )
 
-            audio_args = build_supplement_args(plan)
             current_app.logger.info(f"'{basename}' Remux plan: {plan}")
-            result = subprocess.run(
-                [
-                    current_app.config["FFMPEG_BIN"],
-                    "-y",
-                    "-i",
-                    staging_source,
-                    "-map",
-                    "0:V",
-                    "-c:v",
-                    "copy",
-                ]
-                + audio_args
-                # The attachments (subtitle fonts) stay, as in the import
-                # pass. copy_image_attachments adds the cover art again.
-                + ["-map", "0:s:?", "-c:s", "copy", "-map", "0:t?", "-c:t", "copy"]
-                + [staging_output],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"'{basename}' ffmpeg failed: {result.stderr[-500:]}"
-                )
-            copy_image_attachments(staging_source, staging_output)
+            run_audio_pass(staging_source, staging_output, plan)
 
             # Never replace the library copy with a remux that failed. The
             # track count and the codec at each position must match the

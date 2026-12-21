@@ -342,7 +342,6 @@ def _fake_audio_plan(app, monkeypatch):
     import app.media.videos as videos
     from app.media.tracks import audio_supplements
     from app.media.tracks import edits as track_edits
-    from app.media.tracks import remux
     from app.media.tracks import scan as track_scan
 
     audio = [{"format": "AC-3", "language": "eng", "language_name": "English"}]
@@ -352,10 +351,9 @@ def _fake_audio_plan(app, monkeypatch):
         format = "Matroska"
         duration = None
 
-    def fake_ffmpeg(command, **kwargs):
-        with open(command[-1], "wb") as f:
+    def fake_audio_pass(source, output, plan, on_line=None):
+        with open(output, "wb") as f:
             f.write(b"remuxed")
-        return SimpleNamespace(returncode=0, stderr="")
 
     monkeypatch.setattr(
         videos, "copy_with_progress", lambda src, dst, *a, **k: shutil.copy(src, dst)
@@ -368,8 +366,7 @@ def _fake_audio_plan(app, monkeypatch):
     )
     monkeypatch.setattr(track_scan, "get_audio_tracks_from_file", lambda path: audio)
     monkeypatch.setattr(track_scan, "get_subtitle_tracks_from_file", lambda path: [])
-    monkeypatch.setattr(remux.subprocess, "run", fake_ffmpeg)
-    monkeypatch.setattr(audio_supplements, "copy_image_attachments", lambda *args: None)
+    monkeypatch.setattr(audio_supplements, "run_audio_pass", fake_audio_pass)
     monkeypatch.setattr(track_edits, "enqueue_plex_analyze", lambda path: None)
     monkeypatch.setattr(audio_supplements, "enqueue_plex_analyze", lambda path: None)
     os.makedirs(app.config["STAGING_DIR"], exist_ok=True)

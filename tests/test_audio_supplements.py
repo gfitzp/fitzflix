@@ -542,6 +542,9 @@ def test_a_truncated_matroska_without_a_duration_still_gets_its_twins(
     monkeypatch.setattr(remux.subprocess, "Popen", FakeProcess)
     monkeypatch.setattr(videos, "wait_for_subprocess", lambda process, *a, **k: None)
     monkeypatch.setattr(audio_supplements, "copy_image_attachments", lambda *args: None)
+    monkeypatch.setattr(
+        audio_supplements, "add_track_statistics_tags", lambda path: None
+    )
 
     with app.app_context():
         audio_supplements.supplement_lossless_tracks(str(source))
@@ -780,3 +783,73 @@ def test_two_same_named_audio_plans_stage_under_different_names(app, monkeypatch
     assert len(staged) == 2 and staged[0] != staged[1]
     assert all(name.startswith(".src-") for name in staged)
     assert all(name.endswith("-Trailer.mkv") for name in staged)
+
+
+def _size_tags(app, path):
+    """Return the NUMBER_OF_BYTES tag of each audio track of a file, in order."""
+
+    import json
+    import subprocess
+
+    identity = json.loads(
+        subprocess.run(
+            [app.config["MKVMERGE_BIN"], "-J", str(path)],
+            check=True,
+            capture_output=True,
+        ).stdout
+    )
+    return [
+        (track["codec"], track["properties"].get("tag_number_of_bytes"))
+        for track in identity["tracks"]
+        if track["type"] == "audio"
+    ]
+
+
+def test_the_audio_pass_counts_the_size_tags_of_its_output(app, tmp_path):
+    """A new FLAC twin has its own size tag, not the tag of its source track.
+
+    ffmpeg copies the tags of the track that it decoded to the twin, or
+    writes none. The pass must count them from the output."""
+
+    from app.media.tracks.audio_supplements import run_audio_pass
+
+    from tests.media import make_sample_mkv
+
+    source = make_sample_mkv(
+        str(tmp_path / "source.mkv"),
+        audio=(("eng", True),),
+        audio_codec="pcm_s16le",
+        size="160x120",
+    )
+    ((_, source_bytes),) = _size_tags(app, source)
+    assert source_bytes
+
+    output = tmp_path / "output.mkv"
+    lines = []
+    with app.app_context():
+        run_audio_pass(source, str(output), [("flac", 0), ("copy", 0)], lines.append)
+
+    (flac, flac_bytes), (original, original_bytes) = _size_tags(app, output)
+    assert flac == "FLAC" and original != "FLAC"
+    assert original_bytes == source_bytes
+    assert flac_bytes and flac_bytes != source_bytes
+    assert 0 < int(flac_bytes) < int(source_bytes)
+    assert lines
+
+
+def test_a_failed_audio_pass_raises_and_names_the_failure(app, tmp_path, caplog):
+    """ffmpeg cannot read the source. The pass raises, and the log has the cause."""
+
+    import logging
+    import subprocess
+
+    import pytest
+
+    from app.media.tracks.audio_supplements import run_audio_pass
+
+    source = tmp_path / "broken.mkv"
+    source.write_bytes(b"this is not a Matroska file")
+    with app.app_context(), caplog.at_level(logging.WARNING):
+        with pytest.raises(subprocess.CalledProcessError):
+            run_audio_pass(str(source), str(tmp_path / "out.mkv"), [("copy", 0)])
+    assert "'broken.mkv' ffmpeg failed" in caplog.text
