@@ -639,6 +639,127 @@ def test_a_tv_outage_raises_and_sends_no_not_found_email(app, monkeypatch):
     assert sent == []
 
 
+def _no_answer(failures, error):
+    """Return a tmdb_get that raises the error and counts its calls."""
+
+    def get(url, **kwargs):
+        failures.append(url)
+        raise error
+
+    return get
+
+
+def test_a_dropped_connection_is_an_outage_with_one_new_try(app, monkeypatch, caplog):
+    """A request that gets no answer from TMDB is an outage, not an error.
+
+    The refresh writes 1 warning that names the film and the id. It
+    writes no ERROR, sends no email, and queues no apply. A connection
+    that drops gets 1 new try."""
+
+    import logging
+
+    import requests
+
+    from app.metadata.tmdb_refresh import refresh_tmdb_info
+
+    sent, calls, waits = [], [], []
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "key")
+    monkeypatch.setattr("app.email.send_email", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr("app.metadata.tmdb_apply.sleep", waits.append)
+    monkeypatch.setattr(
+        "app.metadata.tmdb_apply.tmdb_get",
+        _no_answer(calls, requests.exceptions.ConnectionError("reset by peer")),
+    )
+    with app.app_context():
+        movie = make_movie("Reset Film", 1999, tmdb_id=990031)
+        db.session.commit()
+        movie_id = movie.id
+
+    with caplog.at_level(logging.WARNING):
+        assert refresh_tmdb_info("Movies", movie_id, 990031) is False
+
+    assert len(calls) == 2 and len(waits) == 1
+    assert sent == []
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    text = caplog.records[0].getMessage()
+    assert "Reset Film" in text and "id 990031" in text
+    assert "ConnectionError" in text
+    assert [
+        job
+        for job in app.sql_queue.jobs
+        if job.func_name == "app.metadata.tmdb_refresh.apply_tmdb_refresh"
+    ] == []
+
+
+def test_a_second_try_that_gets_the_answer_gives_the_payload(app, monkeypatch):
+    """The new try after a dropped connection returns the body of TMDB."""
+
+    import requests
+
+    class _Answer:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"id": 990032, "title": "Second Try"}
+
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise requests.exceptions.ConnectionError("reset by peer")
+        return _Answer()
+
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "key")
+    monkeypatch.setattr("app.metadata.tmdb_apply.sleep", lambda seconds: None)
+    monkeypatch.setattr("app.metadata.tmdb_apply.tmdb_get", get)
+    with app.app_context():
+        movie = make_movie("Second Try", 1999, tmdb_id=990032)
+        db.session.commit()
+        assert movie.tmdb_movie_fetch(990032)["title"] == "Second Try"
+    assert len(calls) == 2
+
+
+def test_a_timeout_is_an_outage_with_no_new_try(app, monkeypatch, caplog):
+    """A timeout of the film fetch and of the series fetch raises the outage.
+
+    The request waited already, so it gets no new try. A title search
+    that fails is the same outage."""
+
+    import logging
+
+    import pytest
+    import requests
+
+    from app.metadata.tmdb_apply import TMDBUnavailable
+
+    sent, calls, waits = [], [], []
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "key")
+    monkeypatch.setattr("app.email.send_email", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr("app.metadata.tmdb_apply.sleep", waits.append)
+    monkeypatch.setattr(
+        "app.metadata.tmdb_apply.tmdb_get",
+        _no_answer(calls, requests.exceptions.ConnectTimeout("timed out")),
+    )
+    with app.app_context():
+        movie = make_movie("Slow Film", 1999)
+        series = make_tv_series("Slow Series")
+        db.session.commit()
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(TMDBUnavailable, match="id 990033"):
+                movie.tmdb_movie_fetch(990033)
+            with pytest.raises(TMDBUnavailable, match="id 990034"):
+                series.tmdb_tv_fetch(990034)
+            with pytest.raises(TMDBUnavailable, match="the title search"):
+                movie.tmdb_movie_fetch()
+            with pytest.raises(TMDBUnavailable, match="the title search"):
+                series.tmdb_tv_fetch()
+    assert len(calls) == 4 and waits == []
+    assert sent == []
+    assert [r.levelname for r in caplog.records] == ["WARNING"] * 4
+
+
 def test_tv_apply_absent_scalar_keys_keep_stored_values(app):
     """Test that absent scalar keys keep the stored values on the TV side (#252).
 

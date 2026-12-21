@@ -497,22 +497,51 @@ def _tmdb_credit(person):
 
 
 class TMDBUnavailable(Exception):
-    """TMDB answered a details request with an error that is not a 404."""
+    """TMDB gave no usable answer to a request of a refresh."""
 
 
-def _raise_unless_not_found(record, tmdb_id, error):
-    """Raise TMDBUnavailable for a TMDB error that is not a 404.
+# The seconds before the 1 new try of a request that got no answer.
 
-    Only a 404 says that the id does not exist. A 429 or a 5xx is an
-    outage. It must not send the "TMDB ID not found" email for each record
-    of a nightly refresh. The refresh stops and changes nothing."""
+TMDB_RETRY_SECONDS = 5
 
-    status = error.response.status_code if error.response is not None else None
-    if status != 404:
-        current_app.logger.warning(
-            f"{record} TMDB answered {status} for id {tmdb_id}. Nothing changed"
-        )
-        raise TMDBUnavailable(f"TMDB answered {status} for id {tmdb_id}") from error
+
+def _refresh_json(record, what, path, params=None):
+    """Return the JSON body of 1 TMDB request of a refresh, or None for a 404.
+
+    Invariant: a request of a refresh has 3 results. They are a body, "this
+    id does not exist" (None), and "TMDB is not available" (TMDBUnavailable).
+    Only a 404 says that the id does not exist. A 429, a 5xx, a dropped
+    connection, a timeout, and a body that is not JSON are an outage. An
+    outage is not an error of Fitzflix. It writes 1 warning that names the
+    record. The refresh stops and changes nothing.
+
+    A connection that drops before an answer gets 1 new try, because a
+    reset is usually over in a moment. A timeout gets none. The request
+    waited 30 seconds already, and a page can wait for this refresh.
+
+    what names the request in the warning, for example "id 603"."""
+
+    for attempt in (1, 2):
+        try:
+            return tmdb_json(path, params, timeout=30)
+        except requests.exceptions.RequestException as error:
+            failure = error
+            dropped = isinstance(
+                error, requests.exceptions.ConnectionError
+            ) and not isinstance(error, requests.exceptions.Timeout)
+            if attempt == 1 and dropped:
+                sleep(TMDB_RETRY_SECONDS)
+                continue
+            break
+    response = failure.response
+    if response is not None and response.status_code == 404:
+        return None
+    if response is not None:
+        problem = f"TMDB answered {response.status_code} for {what}"
+    else:
+        problem = f"TMDB gave no answer for {what} ({type(failure).__name__})"
+    current_app.logger.warning(f"{record} {problem}. Nothing changed")
+    raise TMDBUnavailable(problem) from failure
 
 
 # TMDB can delete a film, and a different site can still name its id. A
@@ -702,26 +731,26 @@ class TMDBMixin(object):
         # writes the 1 INFO line of each movie.
         current_app.logger.debug(f"{self} Getting TMDB data")
         if tmdb_id == None:
-            search = tmdb_json(
+            search = _refresh_json(
+                self,
+                "the title search",
                 "/search/movie",
                 {"query": self.title, "primary_release_year": self.year},
-                timeout=30,
             )
             current_app.logger.debug(f"/search/movie: {search}")
-            if len(search.get("results")) > 0:
-                first_result = search.get("results")[0]
-                tmdb_id = first_result.get("id")
+            results = (search or {}).get("results") or []
+            if results:
+                tmdb_id = results[0].get("id")
 
         if tmdb_id:
             missing_key = TMDB_MOVIE_MISSING_KEY.format(tmdb_id=int(tmdb_id))
-            try:
-                tmdb_info = tmdb_json(
-                    f"/movie/{tmdb_id}",
-                    {"append_to_response": requested_info},
-                    timeout=30,
-                )
-            except requests.exceptions.HTTPError as e:
-                _raise_unless_not_found(self, tmdb_id, e)
+            tmdb_info = _refresh_json(
+                self,
+                f"id {tmdb_id}",
+                f"/movie/{tmdb_id}",
+                {"append_to_response": requested_info},
+            )
+            if tmdb_info is None:
                 current_app.redis.set(missing_key, 1)
                 notify_admin(
                     "TMDB ID not found",
@@ -959,21 +988,22 @@ class TMDBMixin(object):
         requested_info = "aggregate_credits,external_ids,keywords,content_ratings"
         current_app.logger.info(f"{self} Getting TMDB data")
         if tmdb_id == None:
-            search = tmdb_json("/search/tv", {"query": self.title}, timeout=30)
+            search = _refresh_json(
+                self, "the title search", "/search/tv", {"query": self.title}
+            )
             current_app.logger.debug(f"/search/tv: {search}")
-            if len(search.get("results")) > 0:
-                first_result = search.get("results")[0]
-                tmdb_id = first_result.get("id")
+            results = (search or {}).get("results") or []
+            if results:
+                tmdb_id = results[0].get("id")
 
         if tmdb_id:
-            try:
-                tmdb_info = tmdb_json(
-                    f"/tv/{tmdb_id}",
-                    {"append_to_response": requested_info},
-                    timeout=30,
-                )
-            except requests.exceptions.HTTPError as e:
-                _raise_unless_not_found(self, tmdb_id, e)
+            tmdb_info = _refresh_json(
+                self,
+                f"id {tmdb_id}",
+                f"/tv/{tmdb_id}",
+                {"append_to_response": requested_info},
+            )
+            if tmdb_info is None:
                 notify_admin(
                     "TMDB ID not found",
                     "nonexistent_tmdb_id_tv",
