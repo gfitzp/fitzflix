@@ -85,10 +85,12 @@ SETTINGS = {
         Setting(
             "CREATE_FLAC_TWINS",
             "Create FLAC twins",
-            "The import adds a FLAC twin to each lossless track. This is off "
-            "by default. Turn it on only for a player that cannot play the "
-            "original and that gets no FLAC from Plex. While this is off, "
-            "the import also leaves out the twins that a rip has.",
+            "Add a FLAC twin for each lossless track if a FLAC twin does not "
+            "already exist. Turn it on only if using a player that cannot "
+            "play the original lossless format. While this setting is off, "
+            "the import will also remove any FLAC twins already present in a "
+            "rip. The library file then has only the original tracks, and "
+            "any offsite archive will keep the rip as it is.",
             "flag",
         ),
         Setting(
