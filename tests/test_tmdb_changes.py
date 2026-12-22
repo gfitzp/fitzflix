@@ -108,8 +108,9 @@ def test_window_is_day_sliced_and_clamped_to_the_lookback(app, monkeypatch):
     """Test that the sweep slices the window by day and clamps the lookback.
 
     A watermark older than the 14-day change history of TMDB clamps to
-    the cap. Older edits are unknowable. The sweep enumerates the window
-    in 1-day slices. Thus, no slice can approach the 500-page limit."""
+    the cap. Older edits are unknowable. The end date of the API is a
+    part of the range. Thus, a slice sends the same day 2 times, and
+    the sweep reads each day 1 time."""
 
     import app.metadata.tmdb_changes as tc
 
@@ -124,16 +125,102 @@ def test_window_is_day_sliced_and_clamped_to_the_lookback(app, monkeypatch):
     )
     assert len(starts) == tc.LOOKBACK_CAP_DAYS + 1
     for _, p in seen:
-        start = datetime.fromisoformat(p["start_date"])
-        end = datetime.fromisoformat(p["end_date"])
-        assert end - start == timedelta(days=1)
+        assert p["end_date"] == p["start_date"]
+
+
+def refused_page():
+    """Return the HTTP error that TMDB gives for a page after its last page."""
+
+    import requests
+
+    response = requests.Response()
+    response.status_code = 400
+    return requests.exceptions.HTTPError("400 Client Error", response=response)
+
+
+def test_a_day_that_tmdb_does_not_give_in_full_moves_the_watermark(
+    app, monkeypatch, caplog
+):
+    """Test that a day with too many changes does not hold the watermark.
+
+    TMDB refuses the pages after its last permitted page. A new read of
+    that day gets the same refusal. Thus, the sweep queues the ids that
+    it read, writes 1 warning for the day, and moves the watermark."""
+
+    import logging
+
+    import app.metadata.tmdb_changes as tc
+    from app import db
+
+    with app.app_context():
+        jaws = make_movie("Jaws", 1975, tmdb_id=578)
+        make_movie("Gandhi", 1982, tmdb_id=783)
+        db.session.commit()
+        jaws_id = jaws.id
+
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "test-key")
+    stamp = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    app.redis.set(tc.LAST_RUN_KEY, stamp)
+    large_day = datetime.fromisoformat(stamp).date().isoformat()
+    movie_pages_asked = []
+
+    def fake_tmdb_get(url, params=None, **kwargs):
+        if url.endswith("/tv/changes") or params["start_date"] != large_day:
+            return changes_page([])
+        movie_pages_asked.append(params["page"])
+        if params["page"] > 3:
+            response = changes_page([])
+            response.raise_for_status = lambda: (_ for _ in ()).throw(refused_page())
+            return response
+        response = changes_page([578] if params["page"] == 2 else [params["page"]])
+        response._payload.update(total_pages=9, total_results=900)
+        return response
+
+    monkeypatch.setattr("app.metadata.tmdb_apply.tmdb_get", fake_tmdb_get)
+
+    with caplog.at_level(logging.WARNING):
+        assert tc.refresh_changed_records() == 1
+
+    assert [job.args for job in app.request_queue.jobs] == [("Movies", jaws_id, 578)]
+    assert movie_pages_asked == [1, 2, 3, 4]
+    assert app.redis.get(tc.LAST_RUN_KEY).decode() != stamp
+    warnings = [r.getMessage() for r in caplog.records if "TMDB changes" in r.msg]
+    assert warnings == [
+        f"TMDB changes: the movie list of {large_day} has 900 ids, and TMDB "
+        f"gave only 3. The sweep cannot know the others. Run the bulk TMDB "
+        f"refresh of the maintenance page to update the library"
+    ]
+
+
+def test_a_refusal_of_the_first_page_keeps_the_watermark(app, monkeypatch):
+    """Test that a refused first page is a failed request.
+
+    The first page of a day always exists. Thus, a refusal of it is an
+    error of the request, and the next sweep must cover the window
+    again."""
+
+    import app.metadata.tmdb_changes as tc
+
+    monkeypatch.setitem(app.config, "TMDB_API_KEY", "test-key")
+    stamp = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    app.redis.set(tc.LAST_RUN_KEY, stamp)
+
+    def fake_tmdb_get(url, params=None, **kwargs):
+        response = changes_page([])
+        response.raise_for_status = lambda: (_ for _ in ()).throw(refused_page())
+        return response
+
+    monkeypatch.setattr("app.metadata.tmdb_apply.tmdb_get", fake_tmdb_get)
+
+    assert tc.refresh_changed_records() == 0
+    assert app.redis.get(tc.LAST_RUN_KEY).decode() == stamp
 
 
 def test_failed_enumeration_keeps_the_watermark(app, monkeypatch):
     """Test that a failed enumeration keeps the watermark.
 
-    A cut-short read must not advance the watermark. The next sweep
-    covers the window again. A title that is refreshed 2 times is
+    A request with no answer must not advance the watermark. The next
+    sweep covers the window again. A title that is refreshed 2 times is
     harmless. A missed edit is not."""
 
     import app.metadata.tmdb_changes as tc

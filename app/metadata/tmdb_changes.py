@@ -9,16 +9,26 @@ the ids of the library. Then it enqueues the standard TMDB refresh for
 only the records that changed. Thus, the edits arrive within a day, and
 the task does not fetch thousands of titles again for no reason.
 
-The task enumerates the window in slices of 1 day. A single query near
-the lookback cap can exceed the 500-page limit of the API (movies alone
-run approximately 70 pages a day). A slice of 1 day never comes near
-the limit. A Redis watermark records the last completed sweep. The
-watermark moves only when both enumerations completed with no error.
-Thus, the next sweep covers a partial night again. In the worst case,
-Fitzflix refreshes a title 2 times. That is harmless. A watermark older
-than the 14-day history cannot be recovered from here. The sweep clamps
-to the cap. The log then points to the bulk refresh on the maintenance
+The task enumerates the window in slices of 1 day. The API gives only
+a limited number of pages for 1 query, and a usual day has approximately
+70 pages of films. TMDB ignores a time of day in the dates. Thus, a
+slice cannot be smaller than 1 day. The end date is a part of the range.
+Thus, a slice sends the same day as its start date and its end date.
+
+A Redis watermark records the last sweep in which each request got an
+answer. The watermark stays only when a request failed. Then the next
+sweep covers the window again. In the worst case, Fitzflix refreshes a
+title 2 times. That is harmless.
+
+A day with a bulk edit at TMDB can have more pages than the API gives.
+A new read of that day cannot give more. Thus, the sweep reads the pages
+that the API gives, writes 1 warning for that day, and moves the
+watermark. The warning points to the bulk refresh on the maintenance
 page.
+
+A watermark older than the 14-day history cannot be recovered from here.
+The sweep clamps to the cap. The log then points to the bulk refresh on
+the maintenance page.
 
 The TV filter selects only ended and canceled series.
 refresh_in_production_tv fetches all the other series again each night.
@@ -28,6 +38,8 @@ the nightly sweep covers.
 """
 
 import traceback
+
+import requests
 
 from datetime import datetime, timedelta, timezone
 
@@ -54,60 +66,79 @@ LAST_RUN_KEY = "fitzflix:tmdb-changes:last-run"
 
 LOOKBACK_CAP_DAYS = 14
 
-# The API refuses pages after page 500 on every paginated endpoint. A
-# slice of 1 day never reaches the cap. Thus, a read that touches the
-# cap is a truncated read.
+# The API answers a page after its last permitted page with this status.
 
-PAGE_CAP = 500
+REFUSED_PAGE_STATUS = 400
+
+
+def _changed_ids_of_day(media_type, day):
+    """Return (ids, total, full) for the TMDB ids edited on 1 day.
+
+    total is the number of ids that TMDB reports for the day. full is
+    False if the API refused a page. A refused page ends the read of the
+    day. It is not a failure, because a new request for that page gets
+    the same answer. Each other error goes to the caller."""
+
+    ids = set()
+    total = 0
+    page = 1
+    total_pages = 1
+    while page <= total_pages:
+        try:
+            body = tmdb_json(
+                f"/{media_type}/changes",
+                {
+                    "start_date": day.isoformat(),
+                    "end_date": day.isoformat(),
+                    "page": page,
+                },
+            )
+        except requests.exceptions.HTTPError as error:
+            refused = (
+                page > 1
+                and error.response is not None
+                and error.response.status_code == REFUSED_PAGE_STATUS
+            )
+            if not refused:
+                raise
+            return ids, total, False
+        body = body or {}
+        ids.update(item["id"] for item in body.get("results") or [] if item.get("id"))
+        total = body.get("total_results") or 0
+        total_pages = body.get("total_pages") or 1
+        page += 1
+    return ids, total, True
 
 
 def _changed_ids(media_type, window_start, window_end):
-    """Return (ids, complete) for the TMDB ids edited in the window.
+    """Return (ids, answered) for the TMDB ids edited in the window.
 
     The type is "movie" or "tv". This function enumerates the window in
-    slices of 1 day to stay under the page limit. complete is False if
-    a slice failed or was truncated. Then the caller keeps the
-    watermark. Thus, the sweep of the next day covers the window
-    again."""
+    slices of 1 day. answered is False if a request failed. Then the
+    caller keeps the watermark. Thus, the sweep of the next day covers
+    the window again. A day that the API does not give in full gets 1
+    warning, and answered stays True."""
 
     ids = set()
-    complete = True
+    answered = True
     day = window_start.date()
     while day <= window_end.date():
-        page = 1
-        total_pages = 1
-        while page <= total_pages:
-            try:
-                body = (
-                    tmdb_json(
-                        f"/{media_type}/changes",
-                        {
-                            "start_date": day.isoformat(),
-                            "end_date": (day + timedelta(days=1)).isoformat(),
-                            "page": page,
-                        },
-                    )
-                    or {}
-                )
-            except Exception:
-                current_app.logger.warning(traceback.format_exc())
-                complete = False
-                break
-            ids.update(
-                item["id"] for item in body.get("results") or [] if item.get("id")
-            )
-            total_pages = body.get("total_pages") or 1
-            if total_pages > PAGE_CAP:
+        try:
+            day_ids, total, full = _changed_ids_of_day(media_type, day)
+        except Exception:
+            current_app.logger.warning(traceback.format_exc())
+            answered = False
+        else:
+            ids.update(day_ids)
+            if not full:
                 current_app.logger.warning(
-                    f"TMDB changes: {media_type} slice {day} reports "
-                    f"{total_pages} pages, beyond the API's {PAGE_CAP}-page "
-                    f"ceiling; the read is truncated"
+                    f"TMDB changes: the {media_type} list of {day} has "
+                    f"{total} ids, and TMDB gave only {len(day_ids)}. The "
+                    f"sweep cannot know the others. Run the bulk TMDB "
+                    f"refresh of the maintenance page to update the library"
                 )
-                total_pages = PAGE_CAP
-                complete = False
-            page += 1
         day += timedelta(days=1)
-    return ids, complete
+    return ids, answered
 
 
 def refresh_changed_records():
@@ -143,8 +174,8 @@ def refresh_changed_records():
             )
             window_start = cap
 
-        changed_movies, movies_complete = _changed_ids("movie", window_start, now)
-        changed_tv, tv_complete = _changed_ids("tv", window_start, now)
+        changed_movies, movies_answered = _changed_ids("movie", window_start, now)
+        changed_tv, tv_answered = _changed_ids("tv", window_start, now)
 
         movies_queued = 0
         movie_rows = (
@@ -199,12 +230,12 @@ def refresh_changed_records():
             )
             tv_queued += 1
 
-        if movies_complete and tv_complete:
+        if movies_answered and tv_answered:
             redis.set(LAST_RUN_KEY, now.isoformat())
         else:
             current_app.logger.warning(
-                "TMDB changes: enumeration was cut short; keeping the "
-                "watermark so the next sweep re-covers the window"
+                "TMDB changes: a request failed. The watermark stays, and "
+                "the next sweep covers the window again"
             )
 
         current_app.logger.info(
