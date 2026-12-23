@@ -505,7 +505,7 @@ def test_a_letterboxd_username_maps_to_1_account(app, admin_client):
     from tests.conftest import ADMIN_EMAIL, MEMBER_EMAIL, _signed_in_client
 
     with app.app_context():
-        User.query.filter_by(email=ADMIN_EMAIL).one().letterboxd_username = "Gfitzp"
+        User.query.filter_by(email=ADMIN_EMAIL).one().letterboxd_username = "Filmfan"
         db.session.commit()
 
     member_client = _signed_in_client(app, MEMBER_EMAIL)
@@ -515,7 +515,7 @@ def test_a_letterboxd_username_maps_to_1_account(app, admin_client):
         "/profile",
         data={
             "csrf_token": token,
-            "letterboxd_username": "gfitzp",
+            "letterboxd_username": "filmfan",
             "letterboxd_submit": "Update Letterboxd Sync",
         },
         follow_redirects=True,

@@ -83,7 +83,7 @@ class FakePlex:
     def get(self, url, params=None):
         params = params or {}
         if "plex.tv/api/v2/user" in url:
-            return {"username": "gfitzpatrick"}
+            return {"username": "plexfan"}
         if "watchlist/all" in url:
             items = [
                 {
@@ -152,7 +152,7 @@ def fitzflix_watchlist_tmdb_ids(user_id):
 
 def setup_user(app):
     user = User.query.first()
-    user.plex_username = "gfitzpatrick"
+    user.plex_username = "plexfan"
     db.session.commit()
     return user.id
 
